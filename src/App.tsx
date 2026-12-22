@@ -26,8 +26,13 @@ import { ThemesDrawer } from './components/ThemesDrawer';
 import { VibeCanvas } from './components/VibeCanvas';
 import { DEMO_TRACKS, DemoSynthPlayer, type DemoTrack } from './engine/demoSynth';
 import {
+  sendYouTubeExtensionControl,
+  subscribeYouTubeExtensionSync,
+} from './engine/extensionBridge';
+import {
   FloatingGlassCaptions,
   isFloatingCaptionsSupported,
+  type FloatingLyricsStatus,
 } from './engine/floatingCaptions';
 import {
   clearCachedDriveToken,
@@ -40,6 +45,10 @@ import type { RecordedNoteSession } from './engine/notesTypes';
 import { LiveCaptionController } from './engine/speechLyrics';
 import { UniversalVibeEngine } from './engine/vibeEngine';
 import { classifyMoodFromAudio, VIBE_THEMES } from './engine/vibeThemes';
+import {
+  lookupSyncedLyrics,
+  type SyncedLyricsLookupResult,
+} from './engine/youtubeLyrics';
 import {
   DEFAULT_ENGINE_CONFIG,
   type AudioSourceType,
@@ -151,6 +160,9 @@ export default function App() {
   const syncedClockStartRef = useRef<number>(0);
   const syncedClockOffsetRef = useRef<number>(0);
   const floatingTogglePlayRef = useRef<() => void>(() => {});
+  const floatingLookupRef = useRef<(q: string) => void>(() => {});
+  const lastExtTrackKeyRef = useRef<string>('');
+  const extensionActiveRef = useRef<boolean>(false);
 
   const [config, setConfig] = useState<VibeEngineConfig>(() => loadSavedConfig());
   const [savedSheets, setSavedSheets] = useState<LyricSheet[]>(() => loadSavedSheets());
@@ -169,12 +181,14 @@ export default function App() {
   const [volume, setVolume] = useState<number>(0.78);
   const [muted, setMuted] = useState<boolean>(false);
   const [currentTimeMs, setCurrentTimeMs] = useState<number>(0);
-  const [durationMs, setDurationMs] = useState<number>(DEMO_TRACKS[0].durationMs);
+  const [durationMs, setDurationMs] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [trackTitle, setTrackTitle] = useState<string>(DEMO_TRACKS[0].title);
-  const [trackArtist, setTrackArtist] = useState<string>(DEMO_TRACKS[0].artist);
+  const [trackTitle, setTrackTitle] = useState<string>('');
+  const [trackArtist, setTrackArtist] = useState<string>('');
   const [lines, setLines] = useState<LyricLine[]>([]);
+  const [lyricsStatus, setLyricsStatus] = useState<FloatingLyricsStatus>('idle');
+  const [extensionConnected, setExtensionConnected] = useState<boolean>(false);
   const [liveCaptionsActive, setLiveCaptionsActive] = useState<boolean>(false);
   const [liveInterim, setLiveInterim] = useState<string>('');
   const [metricsSnapshot, setMetricsSnapshot] = useState<VibeMetrics>(EMPTY_METRICS);
@@ -427,6 +441,7 @@ export default function App() {
     async (track: DemoTrack) => {
       setErrorMessage(null);
       stopAllAudio();
+      extensionActiveRef.current = false;
       setHasSyncedClock(false);
       setSyncOffsetMs(0);
       const idx = DEMO_TRACKS.findIndex((t) => t.id === track.id);
@@ -444,6 +459,7 @@ export default function App() {
         setTrackTitle(track.title);
         setTrackArtist(`${track.artist} · ${track.genre}`);
         setLines(track.lyrics);
+        setLyricsStatus(track.lyrics.length > 0 ? 'found' : 'idle');
         setDurationMs(track.durationMs);
         setCurrentTimeMs(0);
         setIsListening(true);
@@ -628,7 +644,126 @@ export default function App() {
     }
   }, [currentTimeMs, durationMs, isSyncedClockPlaying]);
 
+  const handleLookupYouTube = useCallback(
+    async (
+      queryOrUrl: string,
+      options?: { skipClockStart?: boolean; fallbackTitle?: string; fallbackArtist?: string }
+    ): Promise<SyncedLyricsLookupResult | null> => {
+      const input = queryOrUrl.trim();
+      if (!input) return null;
+
+      setErrorMessage(null);
+      setLyricsStatus('loading');
+      setLines([]);
+      if (options?.fallbackTitle) setTrackTitle(options.fallbackTitle);
+      if (options?.fallbackArtist) setTrackArtist(options.fallbackArtist);
+
+      try {
+        const looksLikeUrl =
+          /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(input) ||
+          /^[A-Za-z0-9_-]{11}$/.test(input);
+        const result = await lookupSyncedLyrics(
+          looksLikeUrl ? { url: input } : { query: input }
+        );
+        const nextTitle = result.title || options?.fallbackTitle || input;
+        const nextArtist = result.artist || options?.fallbackArtist || 'YouTube';
+        const fallbackDurationMs =
+          typeof result.durationSec === 'number' && result.durationSec > 0
+            ? result.durationSec * 1000
+            : durationMs > 0
+              ? durationMs
+              : 180000;
+        const chosenLyrics = result.syncedLyrics || result.plainLyrics || '';
+
+        setTrackTitle(nextTitle);
+        setTrackArtist(nextArtist);
+        if (chosenLyrics) {
+          const parsed = parseLyrics(chosenLyrics, fallbackDurationMs);
+          setLines(parsed.lines);
+          setLyricsStatus('found');
+          if (!options?.skipClockStart) {
+            handleStartSyncedLyricsClock(fallbackDurationMs);
+          }
+        } else {
+          setLines([]);
+          setLyricsStatus('not_found');
+          if (!options?.skipClockStart) {
+            setHasSyncedClock(false);
+            setIsSyncedClockPlaying(false);
+          }
+        }
+        return result;
+      } catch (err) {
+        setLines([]);
+        setLyricsStatus('not_found');
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Could not fetch synced lyrics right now.'
+        );
+        return null;
+      }
+    },
+    [durationMs, handleStartSyncedLyricsClock]
+  );
+
+  // Listen for live YouTube sync events from the companion Chrome Extension
+  useEffect(() => {
+    return subscribeYouTubeExtensionSync((payload) => {
+      extensionActiveRef.current = true;
+      setExtensionConnected(true);
+      setHasSyncedClock(true);
+      syncedClockOffsetRef.current = payload.currentTimeMs;
+      syncedClockStartRef.current = performance.now();
+      setCurrentTimeMs(payload.currentTimeMs);
+      if (payload.durationMs > 0) {
+        setDurationMs(payload.durationMs);
+      }
+      setIsSyncedClockPlaying(payload.isPlaying);
+
+      const trackKey = payload.videoId || `${payload.artist}::${payload.title}`;
+      if (trackKey && trackKey !== lastExtTrackKeyRef.current) {
+        lastExtTrackKeyRef.current = trackKey;
+        const query = payload.url || [payload.artist, payload.title].filter(Boolean).join(' - ');
+        void handleLookupYouTube(query, {
+          skipClockStart: true,
+          fallbackTitle: payload.title,
+          fallbackArtist: payload.artist || 'YouTube',
+        });
+      }
+    });
+  }, [handleLookupYouTube]);
+
+  // Keep browser Media Session metadata & playbackState synced for active local/synced tracks
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const isPlaying = isSyncedClockPlaying || isListening;
+    try {
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      if (trackTitle.trim() && typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: trackTitle,
+          artist: trackArtist || 'Lyravibe',
+        });
+      }
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (!(isSyncedClockPlaying || isListening)) {
+          floatingTogglePlayRef.current();
+        }
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        if (isSyncedClockPlaying || isListening) {
+          floatingTogglePlayRef.current();
+        }
+      });
+    } catch {
+      // MediaSession unsupported or restricted in some contexts
+    }
+  }, [isListening, isSyncedClockPlaying, trackArtist, trackTitle]);
+
   const handleTogglePrimaryAudio = useCallback(() => {
+    if (extensionActiveRef.current) {
+      sendYouTubeExtensionControl('toggle_play');
+      return;
+    }
     if (hasSyncedClock && !isListening) {
       handleToggleSyncedClock();
     } else if (isListening && hasSyncedClock && sourceType === 'system') {
@@ -659,6 +794,10 @@ export default function App() {
   ]);
 
   floatingTogglePlayRef.current = handleTogglePrimaryAudio;
+  floatingLookupRef.current = (query: string) => {
+    extensionActiveRef.current = false;
+    void handleLookupYouTube(query);
+  };
 
   const handleToggleFloating = useCallback(async () => {
     if (floatingRef.current.isOpen()) {
@@ -677,19 +816,19 @@ export default function App() {
     try {
       const opened = await floatingRef.current.open(
         {
-          currentLine:
-            (liveCaptionsActive && liveInterim) ||
-            activeLine ||
-            (lines.length > 0 ? lines[0].text : 'Ready for YouTube sync or live captions'),
+          currentLine: (liveCaptionsActive && liveInterim) || activeLine,
           nextLine: liveCaptionsActive && liveInterim ? activeLine : nextLine,
           trackTitle,
           theme: activeTheme,
           isPlaying: isSyncedClockPlaying || isListening,
           offsetMs: syncOffsetMs,
+          status: lyricsStatus,
+          extensionConnected,
         },
         {
           onTogglePlay: () => floatingTogglePlayRef.current(),
           onNudgeOffset: (delta) => handleNudgeSyncOffset(delta),
+          onLookupQuery: (q) => floatingLookupRef.current(q),
           onClose: () => setIsFloatingOpen(false),
         }
       );
@@ -706,17 +845,19 @@ export default function App() {
   }, [
     activeLyricIndex,
     activeTheme,
+    extensionConnected,
     handleNudgeSyncOffset,
     isListening,
     isSyncedClockPlaying,
     lines,
     liveCaptionsActive,
     liveInterim,
+    lyricsStatus,
     syncOffsetMs,
     trackTitle,
   ]);
 
-  // Keep floating Chrome glass window synchronized with every line/theme/offset change
+  // Keep floating Chrome glass window synchronized with every line/theme/offset/status change
   useEffect(() => {
     if (!isFloatingOpen) return;
     const activeLine =
@@ -728,25 +869,26 @@ export default function App() {
           ? lines[0].text
           : '';
     floatingRef.current.update({
-      currentLine:
-        (liveCaptionsActive && liveInterim) ||
-        activeLine ||
-        (lines.length > 0 ? lines[0].text : 'Waiting for lyrics or sound...'),
+      currentLine: (liveCaptionsActive && liveInterim) || activeLine,
       nextLine: liveCaptionsActive && liveInterim ? activeLine : nextLine,
       trackTitle,
       theme: activeTheme,
       isPlaying: isSyncedClockPlaying || isListening,
       offsetMs: syncOffsetMs,
+      status: lyricsStatus,
+      extensionConnected,
     });
   }, [
     activeLyricIndex,
     activeTheme,
+    extensionConnected,
     isFloatingOpen,
     isListening,
     isSyncedClockPlaying,
     lines,
     liveCaptionsActive,
     liveInterim,
+    lyricsStatus,
     syncOffsetMs,
     trackTitle,
   ]);
@@ -1004,6 +1146,7 @@ export default function App() {
           beatScale={beatScale}
           zenMode={zenMode}
           captionMode={captionMode}
+          lyricsStatus={lyricsStatus}
           syncOffsetMs={syncOffsetMs}
           stageOffset={stageOffset}
           textAlign={textAlign}
@@ -1290,6 +1433,7 @@ export default function App() {
           isFloatingOpen={isFloatingOpen}
           floatingSupported={floatingSupported}
           isSyncedClockPlaying={isSyncedClockPlaying}
+          extensionConnected={extensionConnected}
           savedSheets={savedSheets}
           driveUserEmail={driveUserEmail}
           driveToken={driveToken}
@@ -1302,13 +1446,14 @@ export default function App() {
             setTrackTitle(title);
             setTrackArtist(artist);
             setLines(nextLines);
+            setLyricsStatus(nextLines.length > 0 ? 'found' : 'idle');
           }}
           onToggleLiveCaptions={handleToggleLiveCaptions}
           onChangeCaptionMode={setCaptionMode}
           onNudgeSyncOffset={handleNudgeSyncOffset}
           onResetSyncOffset={handleResetSyncOffset}
           onToggleFloating={() => void handleToggleFloating()}
-          onStartSyncedLyricsClock={handleStartSyncedLyricsClock}
+          onLookupYouTube={(q) => handleLookupYouTube(q)}
           onToggleSyncedClock={handleToggleSyncedClock}
           onConnectTabAudio={() => void connectSystemAudio({ preserveLyrics: true })}
           onSaveSheet={handleSaveSheet}
@@ -1316,6 +1461,7 @@ export default function App() {
             setTrackTitle(sheet.title);
             setTrackArtist(sheet.artist);
             setLines(sheet.lines);
+            setLyricsStatus(sheet.lines.length > 0 ? 'found' : 'idle');
           }}
           onDeleteSheet={(id) => setSavedSheets((prev) => prev.filter((s) => s.id !== id))}
           onStartDemoTrack={(track) => void startDemoTrack(track)}

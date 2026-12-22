@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Lyravibe YouTube Live Sync",
+  "version": "1.0.0",
+  "description": "Connects your active YouTube or YouTube Music tab directly to Lyravibe's floating frosted-glass lyrics overlay.",
+  "permissions": [],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://music.youtube.com/*",
+    "https://*.vercel.app/*",
+    "https://*.run.app/*",
+    "http://localhost:3000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": ["youtube-content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.vercel.app/*",
+        "https://*.run.app/*",
+        "http://localhost:3000/*"
+      ],
+      "js": ["lyravibe-bridge.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

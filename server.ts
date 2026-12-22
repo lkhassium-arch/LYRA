@@ -3,6 +3,7 @@ import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { GoogleGenAI } from '@google/genai';
+import transcribeHandler from './api/transcribe';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -12,26 +13,6 @@ const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
-
-// Dedicated v1beta client for audio transcription (gemini-3.5-transcribe)
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
-
-const ALLOWED_AUDIO_MIMES = new Set<string>([
-  'audio/webm',
-  'audio/ogg',
-  'audio/mp4',
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/flac',
-  'audio/x-m4a',
-  'audio/aac',
-]);
 
 const MODE_INSTRUCTIONS: Record<string, string> = {
   executive:
@@ -92,12 +73,6 @@ const ANALYSIS_SCHEMA = {
   required: ['title', 'overview', 'highlights', 'sections', 'actionItems', 'questions', 'sentiment'],
 };
 
-function normalizeMime(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const base = raw.split(';')[0].trim().toLowerCase();
-  return ALLOWED_AUDIO_MIMES.has(base) ? base : null;
-}
-
 function getUpstreamErrorMessage(err: unknown): { status: number; message: string } {
   const e = err as { status?: number; code?: number; message?: string };
   const status = typeof e?.status === 'number' ? e.status : typeof e?.code === 'number' ? e.code : 500;
@@ -136,67 +111,12 @@ async function createApp() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '26mb' }));
 
-  // POST /api/notes/transcribe -> Raw verbatim transcription via gemini-3.5-transcribe
-  app.post('/api/notes/transcribe', async (req: Request, res: Response) => {
-    if (!ensureApiKey(res)) return;
-
-    const body = req.body as { audioBase64?: unknown; mimeType?: unknown };
-    const audioBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
-    const mimeType = normalizeMime(body?.mimeType);
-
-    if (!audioBase64) {
-      res.status(400).json({ error: 'Missing recorded audio data.' });
-      return;
-    }
-    if (!mimeType) {
-      res.status(400).json({
-        error: 'Unsupported audio format. Use WebM, OGG, MP4/M4A, MP3, WAV, AAC, or FLAC.',
-      });
-      return;
-    }
-    // Enforce ~18 MB decoded ceiling (base64 is ~4/3x binary size)
-    if (audioBase64.length > 25_000_000) {
-      res.status(413).json({
-        error: 'Audio recording is too large (max ~18 MB per clip). Stop earlier or upload a shorter clip.',
-      });
-      return;
-    }
-    if (!/^[A-Za-z0-9+/=\s]+$/.test(audioBase64)) {
-      res.status(400).json({ error: 'Invalid base64 audio payload.' });
-      return;
-    }
-
-    try {
-      const cleanBase64 = audioBase64.replace(/\s+/g, '');
-      const interaction = await audioAi.interactions.create({
-        model: 'gemini-3.5-transcribe',
-        input: [
-          {
-            type: 'audio',
-            data: cleanBase64,
-            mime_type: mimeType,
-          },
-          {
-            type: 'text',
-            text: 'Provide an accurate, clean raw transcription of this audio. Preserve speaker turns with labels like "Speaker 1:" when multiple speakers are clearly audible. Include punctuation and natural paragraph breaks. Do not add summaries or commentary.',
-          },
-        ],
-        store: false,
-      });
-
-      const rawTranscript = (interaction.output_text ?? '').trim();
-      if (!rawTranscript) {
-        res.status(422).json({
-          error: 'No clear speech was detected in this recording. Ensure the source tab had "Share audio" enabled or check your microphone level.',
-        });
-        return;
-      }
-
-      res.json({ rawTranscript });
-    } catch (err) {
-      const mapped = getUpstreamErrorMessage(err);
-      res.status(mapped.status).json({ error: mapped.message });
-    }
+  // /api/transcribe and /api/notes/transcribe -> Shared handler supporting FormData (file + mode) and JSON
+  app.all('/api/transcribe', async (req: Request, res: Response) => {
+    await transcribeHandler(req, res);
+  });
+  app.all('/api/notes/transcribe', async (req: Request, res: Response) => {
+    await transcribeHandler(req, res);
   });
 
   // POST /api/notes/analyze -> Structured note summary & analyzer via gemini-helium

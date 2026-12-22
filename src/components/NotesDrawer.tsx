@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   ExternalLink,
@@ -85,7 +88,7 @@ async function readApiResponse<T>(res: Response, fallbackError: string): Promise
   if (res.status === 404) {
     return {
       data: null,
-      error: 'Transcription endpoint not found (HTTP 404). Make sure the latest api/notes/transcribe.ts and vercel.json are pushed and redeployed.',
+      error: 'Transcription endpoint not found (HTTP 404). Make sure the latest api/transcribe.ts and vercel.json are pushed and redeployed.',
     };
   }
   if (res.status === 504) {
@@ -124,6 +127,30 @@ interface PendingAudioClip {
   filename: string;
   previewUrl: string;
   sessionId?: string;
+}
+
+interface InlineTranscribeResult {
+  sessionId: string;
+  title: string;
+  mode: 'transcribe' | 'summarize';
+  transcript: string;
+  summary: NoteAnalysis | null;
+  wordCount: number;
+  filename: string;
+}
+
+function formatSummaryForCopy(summary: NoteAnalysis): string {
+  const parts: string[] = [summary.title];
+  if (summary.overview) parts.push('', summary.overview);
+  if (summary.highlights.length > 0) {
+    parts.push('', 'Key Takeaways:');
+    summary.highlights.forEach((h) => parts.push(`- ${h}`));
+  }
+  if (summary.actionItems.length > 0) {
+    parts.push('', 'Action Items:');
+    summary.actionItems.forEach((a) => parts.push(`- ${a.task} (${a.owner} · ${a.due})`));
+  }
+  return parts.join('\n');
 }
 
 function getExtensionForMime(mimeType: string): string {
@@ -165,9 +192,10 @@ export function NotesDrawer({
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
-  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [activeAction, setActiveAction] = useState<'transcribe' | 'summarize' | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -176,8 +204,12 @@ export function NotesDrawer({
   );
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('executive');
   const [pendingAudio, setPendingAudio] = useState<PendingAudioClip | null>(null);
+  const [inlineResult, setInlineResult] = useState<InlineTranscribeResult | null>(null);
+  const [showFullTranscript, setShowFullTranscript] = useState(true);
   const [monthlyUsage, setMonthlyUsage] = useState<MonthlyUsage>(() => loadMonthlyUsage());
   const [activityLog, setActivityLog] = useState<ActivityLogEntry[]>(() => loadActivityLog());
+
+  const isTranscribeBusy = activeAction !== null;
 
   const logActivity = (
     type: ActivityEventType,
@@ -311,47 +343,68 @@ export function NotesDrawer({
 
   const transcribeAudioClip = async (
     clip: PendingAudioClip,
-    target: 'raw' | 'summary'
+    mode: 'transcribe' | 'summarize'
   ) => {
-    if (isTranscribing) return;
-    setIsTranscribing(true);
+    if (activeAction !== null) return;
+    setActiveAction(mode);
+    setTranscribeError(null);
     setErrorMsg(null);
     const { result } = clip;
 
     try {
-      const res = await fetch('/api/notes/transcribe', {
+      const formData = new FormData();
+      formData.append('file', result.blob, clip.filename);
+      formData.append('mode', mode);
+
+      const res = await fetch('/api/transcribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: result.base64,
-          mimeType: result.mimeType,
-        }),
+        body: formData,
       });
-      const { data, error } = await readApiResponse<{ rawTranscript?: string }>(
+
+      const { data, error } = await readApiResponse<{
+        transcript?: string;
+        rawTranscript?: string;
+        summary?: NoteAnalysis | null;
+        analysis?: NoteAnalysis | null;
+      }>(
         res,
-        'Could not transcribe recording'
+        mode === 'summarize'
+          ? 'Could not transcribe and summarize recording'
+          : 'Could not transcribe recording'
       );
-      if (error || !data?.rawTranscript) {
-        const msg = error || 'Could not transcribe recording.';
-        setErrorMsg(msg);
+
+      const transcriptText = (data?.transcript || data?.rawTranscript || '').trim();
+      const summaryData = data?.summary || data?.analysis || null;
+
+      if (!res.ok || error || !transcriptText) {
+        const msg =
+          error ||
+          (mode === 'summarize'
+            ? 'Could not transcribe and summarize recording. Please try again.'
+            : 'Could not transcribe recording. Please try again.');
+        setTranscribeError(msg);
         logActivity('error', 'Transcription failed', msg);
         return;
       }
 
       setMonthlyUsage(recordTranscriptionUsage(result.durationMs, result.blob.size));
+      if (mode === 'summarize' && summaryData) {
+        setMonthlyUsage(recordAnalysisUsage());
+      }
 
       const now = new Date();
       const stamp = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const wordCount = data.rawTranscript.trim().split(/\s+/).filter(Boolean).length;
+      const wordCount = transcriptText.split(/\s+/).filter(Boolean).length;
       const newSession: RecordedNoteSession = {
         id: `note-${Date.now()}`,
-        title: `${result.sourceLabel} · ${stamp}`,
+        title: summaryData?.title || `${result.sourceLabel} · ${stamp}`,
         sourceLabel: result.sourceLabel,
         durationMs: result.durationMs,
         createdAt: Date.now(),
-        rawTranscript: data.rawTranscript,
-        analyses: {},
+        rawTranscript: transcriptText,
+        analyses: summaryData ? { executive: summaryData } : {},
       };
+
       setPendingAudio((prev) =>
         prev && prev.previewUrl === clip.previewUrl
           ? { ...prev, sessionId: newSession.id }
@@ -359,32 +412,40 @@ export function NotesDrawer({
       );
       setActiveSession(newSession);
       onSaveSession(newSession);
+      setInlineResult({
+        sessionId: newSession.id,
+        title: newSession.title,
+        mode,
+        transcript: transcriptText,
+        summary: summaryData,
+        wordCount,
+        filename: clip.filename,
+      });
+      setShowFullTranscript(true);
+
       logActivity(
         'transcript_ready',
         newSession.title,
-        `${wordCount} words · Sent to ${target === 'summary' ? 'Summary & Analyzer' : 'Raw Transcript'}`,
+        `${wordCount} words · ${mode === 'summarize' ? 'Transcribed & Summarized' : 'Transcribed'}`,
         newSession.id
       );
-
-      if (target === 'raw') {
-        setView('raw');
-        flashStatus('Transcript ready in Raw Transcript');
+      if (mode === 'summarize' && summaryData) {
+        logActivity('summary_ready', 'Executive summary ready', newSession.title, newSession.id);
+        flashStatus('Transcript & AI summary ready');
       } else {
-        setView('summary');
-        setAnalysisMode('executive');
-        flashStatus('Transcript captured. Generating summary...');
-        await analyzeTranscript(newSession, 'executive', true);
+        flashStatus('Transcript ready');
       }
-    } catch {
-      const msg = 'Network error during transcription. Your clip is saved — retry below.';
-      setErrorMsg(msg);
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : 'Network error during transcription.';
+      const msg = `${detail} Your clip is saved — retry below.`;
+      setTranscribeError(msg);
       logActivity('error', 'Transcription network error', msg);
     } finally {
-      setIsTranscribing(false);
+      setActiveAction(null);
     }
   };
 
-  const handleStopRecording = async (autoTarget?: 'raw' | 'summary') => {
+  const handleStopRecording = async (autoMode?: 'transcribe' | 'summarize') => {
     if (stoppingRef.current || !recorderRef.current.isRecording()) return;
     stoppingRef.current = true;
     stopTimer();
@@ -405,6 +466,8 @@ export function NotesDrawer({
         previewUrl: URL.createObjectURL(result.blob),
       };
       setPendingAudio(clip);
+      setTranscribeError(null);
+      setInlineResult(null);
 
       const mb = (result.blob.size / (1024 * 1024)).toFixed(2);
       logActivity(
@@ -413,8 +476,8 @@ export function NotesDrawer({
         `${formatClock(result.durationMs)} · ${mb} MB`
       );
 
-      if (autoTarget) {
-        await transcribeAudioClip(clip, autoTarget);
+      if (autoMode) {
+        await transcribeAudioClip(clip, autoMode);
       } else {
         flashStatus('Recording saved — click Get Transcript Now or Transcribe & Summarize');
       }
@@ -486,6 +549,8 @@ export function NotesDrawer({
         previewUrl: URL.createObjectURL(recorded.blob),
       };
       setPendingAudio(clip);
+      setTranscribeError(null);
+      setInlineResult(null);
       logActivity(
         'audio_uploaded',
         file.name,
@@ -591,19 +656,22 @@ export function NotesDrawer({
           </div>
         )}
 
-        {(isTranscribing || (isAnalyzing && view === 'record')) && (
+        {(isTranscribeBusy || (isAnalyzing && view === 'record')) && (
           <div
-            className="flex items-center gap-3 rounded-lg border px-4 py-3 text-xs"
+            className="flex items-center gap-3 rounded-lg border px-4 py-3 text-xs backdrop-blur-md"
             style={{
               borderColor: theme.palette.border,
               color: theme.palette.textPrimary,
+              backgroundColor: theme.isLight ? 'rgba(15,23,42,0.03)' : 'rgba(255,255,255,0.04)',
             }}
           >
             <Loader2 className="h-4 w-4 animate-spin shrink-0" style={{ color: theme.palette.accent }} />
             <span>
-              {isTranscribing
-                ? 'Transcribing recorded audio into raw text...'
-                : 'Analyzing transcript into structured notes...'}
+              {activeAction === 'transcribe'
+                ? 'Transcribing recorded audio into text...'
+                : activeAction === 'summarize'
+                  ? 'Transcribing audio and generating AI summary...'
+                  : 'Analyzing transcript into structured notes...'}
             </span>
           </div>
         )}
@@ -692,7 +760,7 @@ export function NotesDrawer({
                   <>
                     <button
                       type="button"
-                      disabled={isTranscribing}
+                      disabled={isTranscribeBusy}
                       onClick={() => void handleStartRecording()}
                       className="inline-flex items-center gap-2 rounded-lg px-4 py-2.5 text-xs font-semibold transition-transform active:scale-[0.98] disabled:opacity-50 whitespace-nowrap shrink-0"
                       style={{
@@ -705,7 +773,7 @@ export function NotesDrawer({
                     </button>
                     <button
                       type="button"
-                      disabled={isTranscribing}
+                      disabled={isTranscribeBusy}
                       onClick={() => fileRef.current?.click()}
                       className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2.5 text-xs font-medium disabled:opacity-50 whitespace-nowrap shrink-0"
                       style={{
@@ -752,7 +820,7 @@ export function NotesDrawer({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleStopRecording('raw')}
+                      onClick={() => void handleStopRecording('transcribe')}
                       className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2.5 text-xs font-semibold whitespace-nowrap shrink-0"
                       style={{
                         backgroundColor: theme.palette.accent,
@@ -819,29 +887,47 @@ export function NotesDrawer({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={isTranscribing}
-                    onClick={() => void transcribeAudioClip(pendingAudio, 'raw')}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-transform active:scale-[0.98] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    disabled={isTranscribeBusy}
+                    onClick={() => void transcribeAudioClip(pendingAudio, 'transcribe')}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-transform active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap shrink-0"
                     style={{
                       backgroundColor: theme.palette.accent,
                       color: theme.isLight ? '#f8fafc' : '#090c14',
                     }}
                   >
-                    <FileText className="h-3.5 w-3.5" />
-                    Get Transcript Now
+                    {activeAction === 'transcribe' ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Transcribing...
+                      </>
+                    ) : (
+                      <>
+                        <FileText className="h-3.5 w-3.5" />
+                        Get Transcript Now
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
-                    disabled={isTranscribing}
-                    onClick={() => void transcribeAudioClip(pendingAudio, 'summary')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium disabled:opacity-50 whitespace-nowrap shrink-0"
+                    disabled={isTranscribeBusy}
+                    onClick={() => void transcribeAudioClip(pendingAudio, 'summarize')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap shrink-0"
                     style={{
                       borderColor: theme.palette.border,
                       color: theme.palette.textPrimary,
                     }}
                   >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Transcribe & Summarize
+                    {activeAction === 'summarize' ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Transcribing & Summarizing...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Transcribe & Summarize
+                      </>
+                    )}
                   </button>
                   {pendingAudio.sessionId && (
                     <button
@@ -849,16 +935,214 @@ export function NotesDrawer({
                       onClick={() => {
                         const match = sessions.find((s) => s.id === pendingAudio.sessionId);
                         if (match) setActiveSession(match);
-                        setView('raw');
+                        setView(inlineResult?.mode === 'summarize' ? 'summary' : 'raw');
                       }}
                       className="ml-auto text-xs font-medium hover:underline whitespace-nowrap shrink-0"
                       style={{ color: theme.palette.accent }}
                     >
-                      Open Saved Transcript
+                      Open Saved Note
                     </button>
                   )}
                 </div>
+
+                {transcribeError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-xs leading-relaxed backdrop-blur-md"
+                    style={{
+                      borderColor: theme.isLight
+                        ? 'rgba(217, 119, 6, 0.4)'
+                        : 'rgba(248, 113, 113, 0.4)',
+                      backgroundColor: theme.isLight
+                        ? 'rgba(254, 243, 199, 0.72)'
+                        : 'rgba(127, 29, 29, 0.32)',
+                      color: theme.isLight ? '#92400e' : '#fecaca',
+                    }}
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold">Transcription failed</p>
+                      <p className="mt-0.5 break-words">{transcribeError}</p>
+                    </div>
+                  </div>
+                )}
               </div>
+            )}
+
+            {inlineResult && (
+              <section
+                aria-label="Transcription results"
+                className="space-y-4 rounded-xl border p-4 backdrop-blur-md"
+                style={{
+                  borderColor: theme.isLight
+                    ? 'rgba(15, 23, 42, 0.14)'
+                    : 'rgba(255, 255, 255, 0.1)',
+                  backgroundColor: theme.isLight
+                    ? 'rgba(255, 255, 255, 0.65)'
+                    : 'rgba(255, 255, 255, 0.05)',
+                }}
+              >
+                {inlineResult.mode === 'summarize' && inlineResult.summary && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-semibold" style={{ color: theme.palette.accent }}>
+                          AI Summary
+                        </p>
+                        <h4 className="mt-0.5 text-sm font-semibold tracking-tight">
+                          {inlineResult.summary.title}
+                        </h4>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopy(formatSummaryForCopy(inlineResult.summary!), 'card-summary')
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+                        style={{
+                          borderColor: theme.palette.border,
+                          color: theme.palette.textPrimary,
+                        }}
+                      >
+                        {copiedKey === 'card-summary' ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedKey === 'card-summary' ? 'Copied' : 'Copy Summary'}
+                      </button>
+                    </div>
+
+                    {inlineResult.summary.overview && (
+                      <p
+                        className="text-xs leading-relaxed"
+                        style={{ color: theme.palette.textSecondary }}
+                      >
+                        {inlineResult.summary.overview}
+                      </p>
+                    )}
+
+                    {inlineResult.summary.highlights.length > 0 && (
+                      <div>
+                        <p
+                          className="mb-1.5 text-[11px] font-semibold"
+                          style={{ color: theme.palette.textMuted }}
+                        >
+                          Key Takeaways
+                        </p>
+                        <ul className="space-y-1 text-xs leading-relaxed">
+                          {inlineResult.summary.highlights.map((item, idx) => (
+                            <li key={idx} className="flex gap-2">
+                              <span style={{ color: theme.palette.accent }}>·</span>
+                              <span>{item}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {inlineResult.summary.actionItems.length > 0 && (
+                      <div>
+                        <p
+                          className="mb-1.5 text-[11px] font-semibold"
+                          style={{ color: theme.palette.textMuted }}
+                        >
+                          Action Items
+                        </p>
+                        <ul className="space-y-1.5 text-xs leading-relaxed">
+                          {inlineResult.summary.actionItems.map((item, idx) => (
+                            <li key={idx} className="flex flex-col">
+                              <span>— {item.task}</span>
+                              <span
+                                className="pl-3 text-[11px]"
+                                style={{ color: theme.palette.textMuted }}
+                              >
+                                {item.owner} · {item.due}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div
+                  className={inlineResult.mode === 'summarize' && inlineResult.summary ? 'border-t pt-3.5' : ''}
+                  style={{ borderColor: theme.palette.border }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {inlineResult.mode === 'summarize' && inlineResult.summary ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowFullTranscript((prev) => !prev)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold"
+                          style={{ color: theme.palette.textPrimary }}
+                        >
+                          {showFullTranscript ? (
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          )}
+                          Full Transcript
+                        </button>
+                      ) : (
+                        <h4 className="text-xs font-semibold">Full Transcript</h4>
+                      )}
+                      <span className="text-[11px]" style={{ color: theme.palette.textMuted }}>
+                        {inlineResult.wordCount} words
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(inlineResult.transcript, 'card-transcript')}
+                        className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+                        style={{
+                          borderColor: theme.palette.border,
+                          color: theme.palette.textPrimary,
+                        }}
+                      >
+                        {copiedKey === 'card-transcript' ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedKey === 'card-transcript' ? 'Copied' : 'Copy Transcript'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const match = sessions.find((s) => s.id === inlineResult.sessionId);
+                          if (match) setActiveSession(match);
+                          setView(inlineResult.mode === 'summarize' ? 'summary' : 'raw');
+                        }}
+                        className="text-xs font-medium hover:underline whitespace-nowrap shrink-0"
+                        style={{ color: theme.palette.accent }}
+                      >
+                        {inlineResult.mode === 'summarize' ? 'Open in Analyzer' : 'Open Editor'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {(inlineResult.mode === 'transcribe' || showFullTranscript) && (
+                    <div
+                      className="mt-2.5 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border p-3 text-xs leading-relaxed code-scroll"
+                      style={{
+                        borderColor: theme.palette.border,
+                        color: theme.palette.textSecondary,
+                        backgroundColor: theme.isLight
+                          ? 'rgba(15, 23, 42, 0.025)'
+                          : 'rgba(2, 6, 23, 0.3)',
+                      }}
+                    >
+                      {inlineResult.transcript}
+                    </div>
+                  )}
+                </div>
+              </section>
             )}
 
             {/* Honest browser-local monthly usage + direct links to account quotas */}

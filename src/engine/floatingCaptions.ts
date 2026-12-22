@@ -1,11 +1,14 @@
 /**
- * Floating Chrome Glass Lyrics Bar (Document Picture-in-Picture API)
- * Opens a real always-on-top, freely draggable floating mini-window in Chrome
- * that hovers above YouTube, Google Meet, or any other tab/window.
- * Uses strictly safe DOM APIs (createElement + textContent; zero innerHTML).
+ * Floating Chrome Glass Lyrics Overlay (Document Picture-in-Picture API)
+ * Frosted glassmorphism always-on-top mini-window with luminous border,
+ * translucent glass pill controls, inline YouTube/song sync search,
+ * live active + faded upcoming lyrics, and zero placeholder data.
+ * Strictly uses safe DOM APIs (createElement + textContent; zero innerHTML).
  */
 
 import type { VibeTheme } from './vibeTypes';
+
+export type FloatingLyricsStatus = 'idle' | 'loading' | 'found' | 'not_found';
 
 export interface FloatingCaptionState {
   currentLine: string;
@@ -14,11 +17,14 @@ export interface FloatingCaptionState {
   theme: VibeTheme;
   isPlaying: boolean;
   offsetMs: number;
+  status: FloatingLyricsStatus;
+  extensionConnected: boolean;
 }
 
 export interface FloatingCaptionCallbacks {
   onTogglePlay: () => void;
   onNudgeOffset: (deltaMs: number) => void;
+  onLookupQuery: (queryOrUrl: string) => void;
   onClose: () => void;
 }
 
@@ -39,13 +45,17 @@ export function isFloatingCaptionsSupported(): boolean {
 
 export class FloatingGlassCaptions {
   private pipWindow: Window | null = null;
+  private rootEl: HTMLDivElement | null = null;
   private cardEl: HTMLDivElement | null = null;
   private titleEl: HTMLDivElement | null = null;
   private currentEl: HTMLDivElement | null = null;
   private nextEl: HTMLDivElement | null = null;
   private offsetEl: HTMLSpanElement | null = null;
   private playBtnEl: HTMLButtonElement | null = null;
+  private searchFormEl: HTMLFormElement | null = null;
+  private searchInputEl: HTMLInputElement | null = null;
   private lastLineText = '';
+  private searchOpen = false;
 
   public isOpen(): boolean {
     return this.pipWindow !== null && !this.pipWindow.closed;
@@ -60,11 +70,11 @@ export class FloatingGlassCaptions {
 
     this.close();
 
-    const win = await api.requestWindow({ width: 580, height: 156 });
+    const win = await api.requestWindow({ width: 600, height: 152 });
     this.pipWindow = win;
 
     const doc = win.document;
-    doc.title = 'Lyravibe — Floating Glass Captions';
+    doc.title = 'Lyravibe — Glass Captions';
 
     const style = doc.createElement('style');
     style.textContent = `
@@ -73,8 +83,22 @@ export class FloatingGlassCaptions {
         width: 100%;
         height: 100%;
         overflow: hidden;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-        background: transparent;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        background: #0b1120;
+        color: #ffffff;
+        -webkit-font-smoothing: antialiased;
+      }
+      .backdrop {
+        width: 100%;
+        height: 100%;
+        padding: 8px;
+        display: flex;
+        align-items: stretch;
+        justify-content: stretch;
+        background: radial-gradient(circle at 20% 0%, rgba(99, 102, 241, 0.28), transparent 60%),
+                    radial-gradient(circle at 85% 100%, rgba(56, 189, 248, 0.22), transparent 60%),
+                    #090e1c;
+        transition: background 650ms ease;
       }
       .shell {
         width: 100%;
@@ -82,85 +106,202 @@ export class FloatingGlassCaptions {
         display: flex;
         flex-direction: column;
         justify-content: space-between;
-        padding: 14px 20px 12px;
-        backdrop-filter: blur(26px) saturate(150%);
-        -webkit-backdrop-filter: blur(26px) saturate(150%);
-        border: 1px solid rgba(255, 255, 255, 0.16);
-        transition: background 650ms ease, color 450ms ease, border-color 450ms ease;
+        gap: 8px;
+        padding: 14px 20px;
+        border-radius: 16px;
+        background: rgba(15, 23, 42, 0.65);
+        backdrop-filter: blur(20px) saturate(160%);
+        -webkit-backdrop-filter: blur(20px) saturate(160%);
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+        transition: background 600ms ease, color 400ms ease, border-color 400ms ease;
       }
       .topbar {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        font-size: 11px;
-        letter-spacing: 0.01em;
-        opacity: 0.72;
+        min-width: 0;
+        flex-shrink: 0;
       }
       .title {
+        flex: 1;
+        min-width: 0;
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: 0.01em;
+        color: rgba(255, 255, 255, 0.72);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
-        font-weight: 500;
       }
       .controls {
         display: flex;
         align-items: center;
-        gap: 4px;
+        gap: 5px;
         flex-shrink: 0;
       }
-      .ctrl-btn {
-        background: rgba(255, 255, 255, 0.1);
-        color: inherit;
-        border: 1px solid rgba(255, 255, 255, 0.16);
-        border-radius: 6px;
-        padding: 2px 7px;
-        font-size: 10px;
+      .pill {
+        background: rgba(255, 255, 255, 0.10);
+        color: rgba(255, 255, 255, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 9999px;
+        padding: 3px 9px;
+        font-size: 10.5px;
         font-weight: 600;
+        line-height: 1.25;
         cursor: pointer;
-        transition: background 140ms ease;
+        white-space: nowrap;
+        backdrop-filter: blur(8px);
+        transition: background 150ms ease, border-color 150ms ease, transform 120ms ease;
       }
-      .ctrl-btn:hover { background: rgba(255, 255, 255, 0.22); }
-      .offset {
-        font-family: ui-monospace, SFMono-Regular, monospace;
-        font-size: 10px;
-        min-width: 34px;
+      .pill:hover {
+        background: rgba(255, 255, 255, 0.20);
+        border-color: rgba(255, 255, 255, 0.22);
+      }
+      .pill:active {
+        transform: scale(0.96);
+      }
+      .pill-offset {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-variant-numeric: tabular-nums;
+        padding: 3px 8px;
+        min-width: 44px;
         text-align: center;
-        opacity: 0.85;
+        cursor: default;
+        color: rgba(255, 255, 255, 0.78);
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 9999px;
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1.25;
+      }
+      .pill-play {
+        background: rgba(255, 255, 255, 0.18);
+        border-color: rgba(255, 255, 255, 0.20);
+        color: #ffffff;
+        padding: 3px 11px;
+      }
+      .pill-play:hover {
+        background: rgba(255, 255, 255, 0.28);
+      }
+      .search-row {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .search-row.open {
+        display: flex;
+      }
+      .search-input {
+        flex: 1;
+        min-width: 0;
+        padding: 5px 12px;
+        border-radius: 9999px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(255, 255, 255, 0.08);
+        color: #ffffff;
+        font-size: 11.5px;
+        outline: none;
+      }
+      .search-input::placeholder {
+        color: rgba(255, 255, 255, 0.45);
+      }
+      .search-input:focus {
+        border-color: rgba(255, 255, 255, 0.36);
+        background: rgba(255, 255, 255, 0.12);
       }
       .lyrics {
         flex: 1;
+        min-height: 0;
         display: flex;
         flex-direction: column;
+        align-items: center;
         justify-content: center;
-        gap: 5px;
+        gap: 4px;
         text-align: center;
         overflow: hidden;
       }
       .current {
-        font-size: clamp(17px, 3.6vw, 24px);
+        width: 100%;
+        font-size: clamp(16px, 3.2vw, 22px);
         font-weight: 650;
-        line-height: 1.2;
+        line-height: 1.24;
         letter-spacing: -0.02em;
-        transition: opacity 280ms ease, transform 320ms cubic-bezier(0.16, 1, 0.3, 1);
+        color: #ffffff;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
+        overflow: hidden;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        transition: opacity 260ms ease, transform 300ms cubic-bezier(0.16, 1, 0.3, 1);
         will-change: transform, opacity;
+      }
+      .current.muted {
+        font-size: clamp(13px, 2.4vw, 15.5px);
+        font-weight: 500;
+        color: rgba(255, 255, 255, 0.72);
       }
       .current.entering {
         opacity: 0;
-        transform: translateY(8px);
+        transform: translate3d(0, 7px, 0);
       }
       .next {
-        font-size: clamp(12px, 2.2vw, 14px);
+        width: 100%;
+        font-size: clamp(12px, 2vw, 13.5px);
         font-weight: 450;
-        line-height: 1.25;
-        opacity: 0.56;
+        line-height: 1.2;
+        color: rgba(255, 255, 255, 0.50);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        transition: opacity 280ms ease;
+        transition: opacity 240ms ease;
       }
+      .next.hidden {
+        display: none;
+      }
+      /* Light theme adaptation (Dawn Mist) */
+      .light .backdrop {
+        background: radial-gradient(circle at 20% 0%, rgba(125, 211, 252, 0.32), transparent 60%),
+                    #e8ecf1;
+      }
+      .light .shell {
+        background: rgba(255, 255, 255, 0.72);
+        border-color: rgba(15, 23, 42, 0.14);
+        box-shadow: 0 8px 32px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+      }
+      .light .title { color: rgba(15, 23, 42, 0.68); }
+      .light .current { color: #0f172a; text-shadow: none; }
+      .light .current.muted { color: rgba(15, 23, 42, 0.62); }
+      .light .next { color: rgba(15, 23, 42, 0.48); }
+      .light .pill {
+        background: rgba(15, 23, 42, 0.08);
+        border-color: rgba(15, 23, 42, 0.10);
+        color: #0f172a;
+      }
+      .light .pill:hover { background: rgba(15, 23, 42, 0.15); }
+      .light .pill-offset {
+        background: rgba(15, 23, 42, 0.05);
+        border-color: rgba(15, 23, 42, 0.09);
+        color: rgba(15, 23, 42, 0.74);
+      }
+      .light .pill-play {
+        background: rgba(15, 23, 42, 0.14);
+        border-color: rgba(15, 23, 42, 0.18);
+      }
+      .light .search-input {
+        background: rgba(15, 23, 42, 0.06);
+        border-color: rgba(15, 23, 42, 0.16);
+        color: #0f172a;
+      }
+      .light .search-input::placeholder { color: rgba(15, 23, 42, 0.45); }
     `;
     doc.head.appendChild(style);
+
+    const backdrop = doc.createElement('div');
+    backdrop.className = 'backdrop';
 
     const shell = doc.createElement('div');
     shell.className = 'shell';
@@ -174,30 +315,66 @@ export class FloatingGlassCaptions {
     const controls = doc.createElement('div');
     controls.className = 'controls';
 
+    const findBtn = doc.createElement('button');
+    findBtn.type = 'button';
+    findBtn.className = 'pill';
+    findBtn.textContent = 'Sync';
+    findBtn.title = 'Paste a YouTube link or search song title';
+
     const minusBtn = doc.createElement('button');
     minusBtn.type = 'button';
-    minusBtn.className = 'ctrl-btn';
+    minusBtn.className = 'pill';
     minusBtn.textContent = '-0.5s';
     minusBtn.title = 'Show lyrics earlier';
     minusBtn.addEventListener('click', () => callbacks.onNudgeOffset(-500));
 
     const offsetLabel = doc.createElement('span');
-    offsetLabel.className = 'offset';
+    offsetLabel.className = 'pill-offset';
 
     const plusBtn = doc.createElement('button');
     plusBtn.type = 'button';
-    plusBtn.className = 'ctrl-btn';
+    plusBtn.className = 'pill';
     plusBtn.textContent = '+0.5s';
     plusBtn.title = 'Show lyrics later';
     plusBtn.addEventListener('click', () => callbacks.onNudgeOffset(500));
 
     const playBtn = doc.createElement('button');
     playBtn.type = 'button';
-    playBtn.className = 'ctrl-btn';
+    playBtn.className = 'pill pill-play';
     playBtn.addEventListener('click', () => callbacks.onTogglePlay());
 
-    controls.append(minusBtn, offsetLabel, plusBtn, playBtn);
+    controls.append(findBtn, minusBtn, offsetLabel, plusBtn, playBtn);
     topbar.append(title, controls);
+
+    const searchForm = doc.createElement('form');
+    searchForm.className = 'search-row';
+    const searchInput = doc.createElement('input');
+    searchInput.type = 'text';
+    searchInput.className = 'search-input';
+    searchInput.placeholder = 'Paste YouTube link or type Artist - Song...';
+    const goBtn = doc.createElement('button');
+    goBtn.type = 'submit';
+    goBtn.className = 'pill pill-play';
+    goBtn.textContent = 'Load';
+    searchForm.append(searchInput, goBtn);
+
+    searchForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = searchInput.value.trim();
+      if (!q) return;
+      callbacks.onLookupQuery(q);
+      searchInput.value = '';
+      this.searchOpen = false;
+      searchForm.classList.remove('open');
+    });
+
+    findBtn.addEventListener('click', () => {
+      this.searchOpen = !this.searchOpen;
+      searchForm.classList.toggle('open', this.searchOpen);
+      if (this.searchOpen) {
+        searchInput.focus();
+      }
+    });
 
     const lyrics = doc.createElement('div');
     lyrics.className = 'lyrics';
@@ -209,25 +386,24 @@ export class FloatingGlassCaptions {
     next.className = 'next';
 
     lyrics.append(current, next);
-    shell.append(topbar, lyrics);
-    doc.body.appendChild(shell);
+    shell.append(topbar, searchForm, lyrics);
+    backdrop.appendChild(shell);
+    doc.body.appendChild(backdrop);
 
+    this.rootEl = backdrop;
     this.cardEl = shell;
     this.titleEl = title;
     this.currentEl = current;
     this.nextEl = next;
     this.offsetEl = offsetLabel;
     this.playBtnEl = playBtn;
+    this.searchFormEl = searchForm;
+    this.searchInputEl = searchInput;
     this.lastLineText = '';
+    this.searchOpen = false;
 
     win.addEventListener('pagehide', () => {
-      this.pipWindow = null;
-      this.cardEl = null;
-      this.titleEl = null;
-      this.currentEl = null;
-      this.nextEl = null;
-      this.offsetEl = null;
-      this.playBtnEl = null;
+      this.clearRefs();
       callbacks.onClose();
     });
 
@@ -236,18 +412,31 @@ export class FloatingGlassCaptions {
   }
 
   public update(state: FloatingCaptionState): void {
-    if (!this.isOpen() || !this.cardEl || !this.currentEl || !this.nextEl || !this.titleEl) {
+    if (
+      !this.isOpen() ||
+      !this.rootEl ||
+      !this.cardEl ||
+      !this.currentEl ||
+      !this.nextEl ||
+      !this.titleEl
+    ) {
       return;
     }
 
     const { theme } = state;
-    this.cardEl.style.background = theme.isLight
-      ? `linear-gradient(135deg, rgba(246, 247, 244, 0.84), ${theme.palette.orbPrimary}cc)`
-      : `linear-gradient(135deg, ${theme.palette.base}d8, ${theme.palette.orbPrimary}b8)`;
-    this.cardEl.style.color = theme.palette.textPrimary;
-    this.cardEl.style.borderColor = theme.palette.border;
+    this.rootEl.classList.toggle('light', Boolean(theme.isLight));
+    this.rootEl.style.background = theme.isLight
+      ? `radial-gradient(circle at 20% 0%, ${theme.palette.orbPrimary}66, transparent 62%), #e8edf2`
+      : `radial-gradient(circle at 18% 0%, ${theme.palette.orbPrimary}99, transparent 62%), radial-gradient(circle at 85% 100%, ${theme.palette.orbSecondary}66, transparent 60%), #070b14`;
 
-    this.titleEl.textContent = `${state.trackTitle || 'Lyravibe'} · ${theme.name}`;
+    const displayTitle = state.trackTitle.trim()
+      ? state.extensionConnected
+        ? `${state.trackTitle} · Live`
+        : state.trackTitle
+      : 'Lyravibe · Click Sync to load a song';
+    this.titleEl.textContent = displayTitle;
+    this.titleEl.title = displayTitle;
+
     if (this.offsetEl) {
       const sec = state.offsetMs / 1000;
       this.offsetEl.textContent = `${sec >= 0 ? '+' : ''}${sec.toFixed(1)}s`;
@@ -256,7 +445,25 @@ export class FloatingGlassCaptions {
       this.playBtnEl.textContent = state.isPlaying ? 'Pause' : 'Play';
     }
 
-    const nextDisplay = state.currentLine || 'Waiting for lyrics or sound...';
+    let nextDisplay = '';
+    let isMuted = false;
+
+    if (state.status === 'loading') {
+      nextDisplay = 'Fetching synced lyrics...';
+      isMuted = true;
+    } else if (state.status === 'not_found') {
+      nextDisplay = 'No synced lyrics found for this track';
+      isMuted = true;
+    } else if (state.currentLine.trim()) {
+      nextDisplay = state.currentLine.trim();
+      isMuted = false;
+    } else {
+      nextDisplay = 'No track synced yet — click Sync or load a song';
+      isMuted = true;
+    }
+
+    this.currentEl.classList.toggle('muted', isMuted);
+
     if (nextDisplay !== this.lastLineText) {
       this.lastLineText = nextDisplay;
       this.currentEl.classList.add('entering');
@@ -269,7 +476,14 @@ export class FloatingGlassCaptions {
       });
     }
 
-    this.nextEl.textContent = state.nextLine ? `Next: ${state.nextLine}` : '';
+    const preview = !isMuted && state.nextLine.trim() ? state.nextLine.trim() : '';
+    if (preview) {
+      this.nextEl.textContent = preview;
+      this.nextEl.classList.remove('hidden');
+    } else {
+      this.nextEl.textContent = '';
+      this.nextEl.classList.add('hidden');
+    }
   }
 
   public close(): void {
@@ -280,13 +494,21 @@ export class FloatingGlassCaptions {
         // Already closed
       }
     }
+    this.clearRefs();
+  }
+
+  private clearRefs(): void {
     this.pipWindow = null;
+    this.rootEl = null;
     this.cardEl = null;
     this.titleEl = null;
     this.currentEl = null;
     this.nextEl = null;
     this.offsetEl = null;
     this.playBtnEl = null;
+    this.searchFormEl = null;
+    this.searchInputEl = null;
     this.lastLineText = '';
+    this.searchOpen = false;
   }
 }

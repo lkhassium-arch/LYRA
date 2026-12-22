@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Mic, Monitor, Move, Music, RotateCcw, Upload } from 'lucide-react';
 import { DEMO_TRACKS, type DemoTrack } from '../engine/demoSynth';
+import type { FloatingLyricsStatus } from '../engine/floatingCaptions';
 import type { AudioSourceType, LyricLine, VibeTheme } from '../engine/vibeTypes';
 
 export type LyricAlign = 'left' | 'center' | 'right';
@@ -25,6 +26,7 @@ interface LyricStageProps {
   beatScale: number;
   zenMode: boolean;
   captionMode: CaptionMode;
+  lyricsStatus: FloatingLyricsStatus;
   syncOffsetMs: number;
   stageOffset: StageOffset;
   textAlign: LyricAlign;
@@ -61,6 +63,7 @@ export function LyricStage({
   beatScale,
   zenMode,
   captionMode,
+  lyricsStatus,
   syncOffsetMs,
   stageOffset,
   textAlign,
@@ -355,7 +358,7 @@ export function LyricStage({
     );
   }
 
-  // Adaptive frosted-glass caption bar mode (Google Live Captions style, faster with next-line preview)
+  // Adaptive frosted-glass caption bar mode (glassmorphism redesign, zero fake placeholders)
   if (captionMode === 'glass') {
     const activeLine =
       activeIndex >= 0 && lines[activeIndex] ? lines[activeIndex] : null;
@@ -365,16 +368,32 @@ export function LyricStage({
         : activeIndex === -1 && lines[0]
           ? lines[0]
           : null;
-    const primaryText =
-      (liveCaptionsActive && liveInterim) ||
-      activeLine?.text ||
-      (lines.length > 0 ? lines[0].text : 'Ready for live captions or YouTube sync');
-    const previewText =
-      liveCaptionsActive && liveInterim
-        ? activeLine?.text ?? ''
-        : nextLine && nextLine.text !== primaryText
-          ? nextLine.text
-          : '';
+    const isLiveSpeech = Boolean(liveCaptionsActive && liveInterim);
+    let primaryText = '';
+    let isMutedText = false;
+
+    if (isLiveSpeech) {
+      primaryText = liveInterim;
+    } else if (lyricsStatus === 'loading') {
+      primaryText = 'Fetching synced lyrics...';
+      isMutedText = true;
+    } else if (lyricsStatus === 'not_found') {
+      primaryText = 'No synced lyrics found for this track';
+      isMutedText = true;
+    } else if (activeLine?.text) {
+      primaryText = activeLine.text;
+    } else if (lines.length > 0) {
+      primaryText = lines[0].text;
+    } else {
+      primaryText = 'No track synced yet — open Lyrics → YouTube';
+      isMutedText = true;
+    }
+
+    const previewText = isLiveSpeech
+      ? activeLine?.text ?? ''
+      : !isMutedText && nextLine && nextLine.text !== primaryText
+        ? nextLine.text
+        : '';
     const offsetSec = syncOffsetMs / 1000;
     const offsetFormatted = `${offsetSec >= 0 ? '+' : ''}${offsetSec.toFixed(1)}s`;
     const glassAlignClass =
@@ -387,7 +406,7 @@ export function LyricStage({
     return (
       <section className="relative z-10 flex h-screen w-full flex-col items-center justify-end px-6 pb-28 pt-24">
         <div
-          className={`group relative w-full max-w-2xl rounded-2xl border px-6 py-4 backdrop-blur-2xl select-none touch-none shadow-2xl ${
+          className={`group relative w-full max-w-2xl rounded-2xl border px-5 py-4 backdrop-blur-xl select-none touch-none ${
             isDraggingBlock ? 'cursor-grabbing' : 'cursor-grab'
           }`}
           style={{
@@ -398,12 +417,14 @@ export function LyricStage({
               ? 'background-color 600ms ease, border-color 500ms ease'
               : 'transform 220ms cubic-bezier(0.16, 1, 0.3, 1), background-color 600ms ease, border-color 500ms ease',
             backgroundColor: theme.isLight
-              ? 'rgba(246, 247, 244, 0.66)'
-              : 'rgba(10, 14, 24, 0.56)',
-            borderColor: theme.palette.border,
+              ? 'rgba(255, 255, 255, 0.72)'
+              : 'rgba(15, 23, 42, 0.65)',
+            borderColor: theme.isLight
+              ? 'rgba(15, 23, 42, 0.14)'
+              : 'rgba(255, 255, 255, 0.15)',
             boxShadow: theme.isLight
-              ? '0 24px 60px rgba(15, 23, 42, 0.16)'
-              : `0 24px 64px rgba(0, 0, 0, 0.42), 0 0 40px ${theme.palette.orbPrimary}`,
+              ? '0 8px 32px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.8)'
+              : '0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
           }}
           onPointerDown={handleBlockPointerDown}
           onPointerMove={handleBlockPointerMove}
@@ -412,15 +433,15 @@ export function LyricStage({
           onDoubleClick={onResetPositions}
           title="Drag anywhere · Double-click to center"
         >
-          {/* Compact bar header with track title and live sync offset */}
+          {/* Compact bar header with truncated track title and glass pill controls */}
           <div
-            className="mb-2 flex items-center justify-between gap-3 text-[11px] opacity-70 transition-opacity duration-200 group-hover:opacity-100"
-            style={{ color: theme.palette.textMuted }}
+            className="mb-2 flex items-center justify-between gap-3 text-[11px]"
+            style={{ color: theme.isLight ? 'rgba(15,23,42,0.68)' : 'rgba(255,255,255,0.72)' }}
           >
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <Move className="h-3 w-3 shrink-0" aria-hidden="true" />
               <span className="truncate font-medium">
-                {trackTitle} · {theme.name}
+                {trackTitle.trim() ? `${trackTitle} · ${theme.name}` : `Lyravibe · ${theme.name}`}
               </span>
             </div>
             <div
@@ -430,28 +451,34 @@ export function LyricStage({
               <button
                 type="button"
                 onClick={() => onNudgeSyncOffset(-500)}
-                className="rounded border px-1.5 py-0.5 font-semibold transition-opacity hover:opacity-100 opacity-80"
+                className="rounded-full border px-2 py-0.5 font-semibold transition-colors"
                 style={{
-                  borderColor: theme.palette.border,
-                  color: theme.palette.textPrimary,
+                  backgroundColor: theme.isLight ? 'rgba(15,23,42,0.08)' : 'rgba(255,255,255,0.10)',
+                  borderColor: theme.isLight ? 'rgba(15,23,42,0.10)' : 'rgba(255,255,255,0.10)',
+                  color: theme.isLight ? '#0f172a' : 'rgba(255,255,255,0.92)',
                 }}
                 title="Show lyrics earlier (-0.5s)"
               >
                 -0.5s
               </button>
               <span
-                className="min-w-[36px] text-center font-[family-name:var(--font-mono)] tabular-nums"
-                style={{ color: theme.palette.textSecondary }}
+                className="min-w-[42px] rounded-full border px-2 py-0.5 text-center font-[family-name:var(--font-mono)] tabular-nums"
+                style={{
+                  backgroundColor: theme.isLight ? 'rgba(15,23,42,0.05)' : 'rgba(255,255,255,0.06)',
+                  borderColor: theme.isLight ? 'rgba(15,23,42,0.09)' : 'rgba(255,255,255,0.10)',
+                  color: theme.isLight ? 'rgba(15,23,42,0.75)' : 'rgba(255,255,255,0.78)',
+                }}
               >
                 {offsetFormatted}
               </span>
               <button
                 type="button"
                 onClick={() => onNudgeSyncOffset(500)}
-                className="rounded border px-1.5 py-0.5 font-semibold transition-opacity hover:opacity-100 opacity-80"
+                className="rounded-full border px-2 py-0.5 font-semibold transition-colors"
                 style={{
-                  borderColor: theme.palette.border,
-                  color: theme.palette.textPrimary,
+                  backgroundColor: theme.isLight ? 'rgba(15,23,42,0.08)' : 'rgba(255,255,255,0.10)',
+                  borderColor: theme.isLight ? 'rgba(15,23,42,0.10)' : 'rgba(255,255,255,0.10)',
+                  color: theme.isLight ? '#0f172a' : 'rgba(255,255,255,0.92)',
                 }}
                 title="Show lyrics later (+0.5s)"
               >
@@ -461,7 +488,7 @@ export function LyricStage({
                 <button
                   type="button"
                   onClick={onResetPositions}
-                  className="ml-1 rounded p-0.5 hover:opacity-100 opacity-80"
+                  className="ml-0.5 rounded-full p-1 hover:opacity-100 opacity-80"
                   style={{ color: theme.palette.accent }}
                   aria-label="Center glass caption bar"
                   title="Center bar"
@@ -472,15 +499,25 @@ export function LyricStage({
             </div>
           </div>
 
-          <div className={`flex flex-col gap-1.5 overflow-hidden ${glassAlignClass}`}>
+          <div className={`flex flex-col justify-center gap-1 overflow-hidden ${glassAlignClass}`}>
             <p
               key={`${activeIndex}-${primaryText}`}
-              className={`${fontClass} caption-slide-in w-full text-balance text-[clamp(1.35rem,2.7vw,2.1rem)] font-semibold leading-[1.2] tracking-[-0.02em]`}
+              className={`${fontClass} caption-slide-in w-full text-balance leading-[1.24] tracking-[-0.02em] ${
+                isMutedText
+                  ? 'text-[clamp(1rem,1.8vw,1.2rem)] font-medium'
+                  : 'text-[clamp(1.3rem,2.5vw,1.9rem)] font-semibold'
+              }`}
               style={{
-                color:
-                  liveCaptionsActive && liveInterim
-                    ? theme.palette.accent
-                    : theme.palette.textPrimary,
+                color: isLiveSpeech
+                  ? theme.palette.accent
+                  : theme.isLight
+                    ? isMutedText
+                      ? 'rgba(15,23,42,0.62)'
+                      : '#0f172a'
+                    : isMutedText
+                      ? 'rgba(255,255,255,0.72)'
+                      : '#ffffff',
+                textShadow: theme.isLight || isMutedText ? 'none' : '0 1px 3px rgba(0, 0, 0, 0.38)',
               }}
             >
               {primaryText}
@@ -488,9 +525,11 @@ export function LyricStage({
             {previewText && (
               <p
                 className="w-full truncate text-sm font-normal transition-opacity duration-300"
-                style={{ color: theme.palette.textSecondary, opacity: 0.62 }}
+                style={{
+                  color: theme.isLight ? 'rgba(15,23,42,0.50)' : 'rgba(255,255,255,0.50)',
+                }}
               >
-                Next: {previewText}
+                {previewText}
               </p>
             )}
           </div>

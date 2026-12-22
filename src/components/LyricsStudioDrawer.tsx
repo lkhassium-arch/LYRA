@@ -18,7 +18,7 @@ import { exportToLrc, formatClock, parseLyrics } from '../engine/lrcParser';
 import { exportAsPdf, exportAsWordDocx } from '../engine/docExports';
 import { plainTextToSafeHtml } from '../engine/googleWorkspace';
 import { isSpeechRecognitionSupported } from '../engine/speechLyrics';
-import { lookupSyncedLyrics, type SyncedLyricsLookupResult } from '../engine/youtubeLyrics';
+import type { SyncedLyricsLookupResult } from '../engine/youtubeLyrics';
 import type { LyricLine, LyricSheet, VibeTheme } from '../engine/vibeTypes';
 import type { CaptionMode } from './LyricStage';
 import { GoogleExportControls } from './GoogleExportControls';
@@ -37,6 +37,7 @@ interface LyricsStudioDrawerProps {
   isFloatingOpen: boolean;
   floatingSupported: boolean;
   isSyncedClockPlaying: boolean;
+  extensionConnected: boolean;
   savedSheets: LyricSheet[];
   driveUserEmail: string | null;
   driveToken: string | null;
@@ -51,7 +52,7 @@ interface LyricsStudioDrawerProps {
   onNudgeSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
   onToggleFloating: () => void;
-  onStartSyncedLyricsClock: (durationMs: number) => void;
+  onLookupYouTube: (queryOrUrl: string) => Promise<SyncedLyricsLookupResult | null>;
   onToggleSyncedClock: () => void;
   onConnectTabAudio: () => void;
   onSaveSheet: (title: string, artist: string, lines: LyricLine[]) => void;
@@ -75,6 +76,7 @@ export function LyricsStudioDrawer({
   isFloatingOpen,
   floatingSupported,
   isSyncedClockPlaying,
+  extensionConnected,
   savedSheets,
   driveUserEmail,
   driveToken,
@@ -89,7 +91,7 @@ export function LyricsStudioDrawer({
   onNudgeSyncOffset,
   onResetSyncOffset,
   onToggleFloating,
-  onStartSyncedLyricsClock,
+  onLookupYouTube,
   onToggleSyncedClock,
   onConnectTabAudio,
   onSaveSheet,
@@ -186,37 +188,27 @@ export function LyricsStudioDrawer({
     setIsLookingUp(true);
     setThumbFailed(false);
     try {
-      const looksLikeUrl =
-        /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(input) ||
-        /^[A-Za-z0-9_-]{11}$/.test(input);
-      const result = await lookupSyncedLyrics(
-        looksLikeUrl ? { url: input } : { query: input }
-      );
+      const result = await onLookupYouTube(input);
+      if (!result) {
+        setYtError('Could not fetch synced lyrics right now.');
+        return;
+      }
       setYtMatch(result);
 
-      const fallbackDurationMs =
-        typeof result.durationSec === 'number' && result.durationSec > 0
-          ? result.durationSec * 1000
-          : durationMs > 0
-            ? durationMs
-            : 180000;
       const chosenLyrics = result.syncedLyrics || result.plainLyrics || '';
-
       setTitleInput(result.title);
       setArtistInput(result.artist || 'YouTube');
       if (chosenLyrics) {
         setRawText(chosenLyrics);
-        const parsed = parseLyrics(chosenLyrics, fallbackDurationMs);
-        onApplyLyrics(result.title, result.artist || 'YouTube', parsed.lines);
-        onStartSyncedLyricsClock(fallbackDurationMs);
+        const lineCount = chosenLyrics.split(/\r?\n/).filter((l) => l.trim()).length;
         flashStatus(
           result.syncedLyrics
-            ? `Synced ${parsed.lines.length} timed lines for "${result.title}"`
-            : `Loaded ${parsed.lines.length} plain lines (auto-spaced)`
+            ? `Synced ${lineCount} timed lines for "${result.title}"`
+            : `Loaded ${lineCount} plain lines (auto-spaced)`
         );
       } else {
         setYtError(
-          `Found "${result.title}", but no public lyrics match yet. Try editing the song title + artist or paste lyrics in Edit.`
+          `No synced lyrics found for "${result.title}". Try editing the song title + artist or paste lyrics in Edit.`
         );
       }
     } catch (err) {
@@ -558,9 +550,11 @@ export function LyricsStudioDrawer({
               </button>
 
               <p className="text-xs leading-relaxed" style={{ color: theme.palette.textMuted }}>
-                {floatingSupported
-                  ? 'Opens an always-on-top frosted-glass mini window you can drag over YouTube or any other tab in Chrome.'
-                  : 'Floating mini-window requires desktop Chrome or Edge (Document Picture-in-Picture). Use Glass Bar inside this tab instead.'}
+                {extensionConnected
+                  ? 'Live YouTube tab detected — song title, timestamp, and Play/Pause sync automatically.'
+                  : floatingSupported
+                    ? 'Opens an always-on-top frosted-glass mini window with a built-in Sync search bar. For automatic YouTube tab detection without pasting links, load the companion extension in Chrome.'
+                    : 'Floating mini-window requires desktop Chrome or Edge (Document Picture-in-Picture). Use Glass Bar inside this tab instead.'}
               </p>
             </div>
           </div>
