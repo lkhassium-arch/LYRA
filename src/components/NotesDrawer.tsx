@@ -5,16 +5,26 @@ import {
   Download,
   ExternalLink,
   FileAudio,
+  FileText,
   Loader2,
   Mic,
   Monitor,
   Pause,
   Play,
+  Sparkles,
   Square,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
+import {
+  appendActivityEntry,
+  clearActivityLog,
+  formatActivityTypeLabel,
+  loadActivityLog,
+  type ActivityEventType,
+  type ActivityLogEntry,
+} from '../engine/activityHistory';
 import { formatClock } from '../engine/lrcParser';
 import { exportAsPdf, exportAsWordDocx } from '../engine/docExports';
 import {
@@ -109,6 +119,28 @@ interface NotesDrawerProps {
 
 type NotesViewTab = 'record' | 'raw' | 'summary' | 'history';
 
+interface PendingAudioClip {
+  result: RecordedAudioResult;
+  filename: string;
+  previewUrl: string;
+  sessionId?: string;
+}
+
+function getExtensionForMime(mimeType: string): string {
+  if (mimeType.includes('mp4')) return 'm4a';
+  if (mimeType.includes('ogg')) return 'ogg';
+  if (mimeType.includes('mpeg') || mimeType.includes('mp3')) return 'mp3';
+  if (mimeType.includes('wav')) return 'wav';
+  return 'webm';
+}
+
+function formatActivityTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const dateStr = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return `${dateStr} · ${timeStr}`;
+}
+
 export function NotesDrawer({
   theme,
   sessions,
@@ -143,8 +175,18 @@ export function NotesDrawer({
     () => sessions[0] ?? null
   );
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('executive');
-  const [lastAudioBlob, setLastAudioBlob] = useState<{ blob: Blob; filename: string } | null>(null);
+  const [pendingAudio, setPendingAudio] = useState<PendingAudioClip | null>(null);
   const [monthlyUsage, setMonthlyUsage] = useState<MonthlyUsage>(() => loadMonthlyUsage());
+  const [activityLog, setActivityLog] = useState<ActivityLogEntry[]>(() => loadActivityLog());
+
+  const logActivity = (
+    type: ActivityEventType,
+    title: string,
+    detail: string,
+    sessionId?: string
+  ) => {
+    setActivityLog((prev) => appendActivityEntry(prev, { type, title, detail, sessionId }));
+  };
 
   useEffect(() => {
     const rec = recorderRef.current;
@@ -154,9 +196,16 @@ export function NotesDrawer({
     };
   }, []);
 
+  useEffect(() => {
+    const url = pendingAudio?.previewUrl;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [pendingAudio?.previewUrl]);
+
   const flashStatus = (msg: string) => {
     setStatusMsg(msg);
-    window.setTimeout(() => setStatusMsg(null), 3000);
+    window.setTimeout(() => setStatusMsg(null), 3200);
   };
 
   const stopTimer = () => {
@@ -220,7 +269,9 @@ export function NotesDrawer({
         'Could not analyze transcript'
       );
       if (error || !data?.analysis) {
-        setErrorMsg(error || 'Could not analyze transcript.');
+        const msg = error || 'Could not analyze transcript.';
+        setErrorMsg(msg);
+        logActivity('error', 'Summary failed', msg, session.id);
         return null;
       }
 
@@ -237,34 +288,35 @@ export function NotesDrawer({
           [mode]: data.analysis,
         },
       };
+      const modeLabel = ANALYSIS_MODE_META.find((m) => m.id === mode)?.label ?? mode;
       setActiveSession(updated);
       onSaveSession(updated);
-      flashStatus(`Ready: ${ANALYSIS_MODE_META.find((m) => m.id === mode)?.label ?? mode} summary`);
+      logActivity(
+        'summary_ready',
+        `${modeLabel} summary ready`,
+        updated.title,
+        updated.id
+      );
+      flashStatus(`Ready: ${modeLabel} summary`);
       return data.analysis;
     } catch {
-      setErrorMsg('Network error while analyzing notes. Make sure the server is running.');
+      const msg = 'Network error while analyzing notes. Make sure the server is running.';
+      setErrorMsg(msg);
+      logActivity('error', 'Summary network error', msg, session.id);
       return null;
     } finally {
       setIsAnalyzing(false);
     }
   };
 
-  const processAudioResult = async (result: RecordedAudioResult) => {
+  const transcribeAudioClip = async (
+    clip: PendingAudioClip,
+    target: 'raw' | 'summary'
+  ) => {
+    if (isTranscribing) return;
     setIsTranscribing(true);
     setErrorMsg(null);
-    const ext = result.mimeType.includes('mp4')
-      ? 'm4a'
-      : result.mimeType.includes('ogg')
-        ? 'ogg'
-        : result.mimeType.includes('mpeg') || result.mimeType.includes('mp3')
-          ? 'mp3'
-          : result.mimeType.includes('wav')
-            ? 'wav'
-            : 'webm';
-    setLastAudioBlob({
-      blob: result.blob,
-      filename: `recording-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.${ext}`,
-    });
+    const { result } = clip;
 
     try {
       const res = await fetch('/api/notes/transcribe', {
@@ -280,7 +332,9 @@ export function NotesDrawer({
         'Could not transcribe recording'
       );
       if (error || !data?.rawTranscript) {
-        setErrorMsg(error || 'Could not transcribe recording.');
+        const msg = error || 'Could not transcribe recording.';
+        setErrorMsg(msg);
+        logActivity('error', 'Transcription failed', msg);
         return;
       }
 
@@ -288,6 +342,7 @@ export function NotesDrawer({
 
       const now = new Date();
       const stamp = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const wordCount = data.rawTranscript.trim().split(/\s+/).filter(Boolean).length;
       const newSession: RecordedNoteSession = {
         id: `note-${Date.now()}`,
         title: `${result.sourceLabel} · ${stamp}`,
@@ -297,20 +352,39 @@ export function NotesDrawer({
         rawTranscript: data.rawTranscript,
         analyses: {},
       };
+      setPendingAudio((prev) =>
+        prev && prev.previewUrl === clip.previewUrl
+          ? { ...prev, sessionId: newSession.id }
+          : prev
+      );
       setActiveSession(newSession);
       onSaveSession(newSession);
-      setView('summary');
-      setAnalysisMode('executive');
-      flashStatus('Raw transcript captured. Generating summary...');
-      await analyzeTranscript(newSession, 'executive', true);
+      logActivity(
+        'transcript_ready',
+        newSession.title,
+        `${wordCount} words · Sent to ${target === 'summary' ? 'Summary & Analyzer' : 'Raw Transcript'}`,
+        newSession.id
+      );
+
+      if (target === 'raw') {
+        setView('raw');
+        flashStatus('Transcript ready in Raw Transcript');
+      } else {
+        setView('summary');
+        setAnalysisMode('executive');
+        flashStatus('Transcript captured. Generating summary...');
+        await analyzeTranscript(newSession, 'executive', true);
+      }
     } catch {
-      setErrorMsg('Network error during transcription. Please try again.');
+      const msg = 'Network error during transcription. Your clip is saved — retry below.';
+      setErrorMsg(msg);
+      logActivity('error', 'Transcription network error', msg);
     } finally {
       setIsTranscribing(false);
     }
   };
 
-  const handleStopAndTranscribe = async () => {
+  const handleStopRecording = async (autoTarget?: 'raw' | 'summary') => {
     if (stoppingRef.current || !recorderRef.current.isRecording()) return;
     stoppingRef.current = true;
     stopTimer();
@@ -320,9 +394,30 @@ export function NotesDrawer({
       const result = await recorderRef.current.stop();
       if (!result) {
         setErrorMsg('No audio was captured. Try recording for at least a couple of seconds.');
+        logActivity('error', 'Empty recording', 'No audio samples were captured');
         return;
       }
-      await processAudioResult(result);
+
+      const ext = getExtensionForMime(result.mimeType);
+      const clip: PendingAudioClip = {
+        result,
+        filename: `recording-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.${ext}`,
+        previewUrl: URL.createObjectURL(result.blob),
+      };
+      setPendingAudio(clip);
+
+      const mb = (result.blob.size / (1024 * 1024)).toFixed(2);
+      logActivity(
+        'recording_stopped',
+        `${result.sourceLabel} clip saved`,
+        `${formatClock(result.durationMs)} · ${mb} MB`
+      );
+
+      if (autoTarget) {
+        await transcribeAudioClip(clip, autoTarget);
+      } else {
+        flashStatus('Recording saved — click Get Transcript Now or Transcribe & Summarize');
+      }
     } finally {
       stoppingRef.current = false;
     }
@@ -331,16 +426,23 @@ export function NotesDrawer({
   const handleStartRecording = async () => {
     setErrorMsg(null);
     setStatusMsg(null);
+    const label =
+      sourceMode === 'mixed'
+        ? 'Meet + Mic'
+        : sourceMode === 'tab'
+          ? 'Tab Audio'
+          : 'Microphone';
     try {
       await recorderRef.current.start(sourceMode, () => {
         // Triggered automatically when user clicks "Stop sharing" on Google Meet tab
         if (recorderRef.current.isRecording()) {
-          void handleStopAndTranscribe();
+          void handleStopRecording();
         }
       });
       setIsRecording(true);
       setIsPaused(false);
       setElapsedMs(0);
+      logActivity('recording_started', `Started ${label} recording`, 'Capture active');
       stopTimer();
       timerRef.current = window.setInterval(() => {
         setElapsedMs(recorderRef.current.getElapsedMs());
@@ -351,6 +453,7 @@ export function NotesDrawer({
           ? err.message
           : 'Could not start recording. Check microphone or tab audio permissions.';
       setErrorMsg(msg);
+      logActivity('error', 'Could not start recording', msg);
     }
   };
 
@@ -369,14 +472,30 @@ export function NotesDrawer({
     e.target.value = '';
     if (!file) return;
     if (file.size > 18 * 1024 * 1024) {
-      setErrorMsg('Please select an audio file under 18 MB.');
+      const msg = 'Please select an audio file under 18 MB.';
+      setErrorMsg(msg);
+      logActivity('error', 'File too large', file.name);
       return;
     }
+    setErrorMsg(null);
     try {
       const recorded = await fileToRecordedAudio(file);
-      await processAudioResult(recorded);
+      const clip: PendingAudioClip = {
+        result: recorded,
+        filename: file.name,
+        previewUrl: URL.createObjectURL(recorded.blob),
+      };
+      setPendingAudio(clip);
+      logActivity(
+        'audio_uploaded',
+        file.name,
+        `${(file.size / (1024 * 1024)).toFixed(2)} MB · Ready to transcribe`
+      );
+      flashStatus('Audio ready — click Get Transcript Now or Transcribe & Summarize');
     } catch {
-      setErrorMsg('Could not read the selected audio file.');
+      const msg = 'Could not read the selected audio file.';
+      setErrorMsg(msg);
+      logActivity('error', 'Audio read failed', file.name);
     }
   };
 
@@ -431,7 +550,7 @@ export function NotesDrawer({
             { id: 'record', label: 'Record' },
             { id: 'raw', label: 'Raw Transcript' },
             { id: 'summary', label: 'Summary & Analyzer' },
-            { id: 'history', label: `Saved (${sessions.length})` },
+            { id: 'history', label: `History (${sessions.length})` },
           ] as const
         ).map((item) => {
           const active = view === item.id;
@@ -621,46 +740,124 @@ export function NotesDrawer({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleStopAndTranscribe()}
+                      onClick={() => void handleStopRecording()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2.5 text-xs font-medium whitespace-nowrap shrink-0"
+                      style={{
+                        borderColor: theme.palette.border,
+                        color: theme.palette.textPrimary,
+                      }}
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      Stop & Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleStopRecording('raw')}
                       className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2.5 text-xs font-semibold whitespace-nowrap shrink-0"
                       style={{
                         backgroundColor: theme.palette.accent,
                         color: theme.isLight ? '#f8fafc' : '#090c14',
                       }}
                     >
-                      <Square className="h-3 w-3 fill-current" />
-                      Stop & Transcribe
+                      <FileText className="h-3.5 w-3.5" />
+                      Get Transcript Now
                     </button>
                   </>
                 )}
               </div>
             </div>
 
-            {lastAudioBlob && (
+            {pendingAudio && (
               <div
-                className="flex items-center justify-between border-t pt-4"
-                style={{ borderColor: theme.palette.border }}
+                className="space-y-3 rounded-xl border p-4"
+                style={{
+                  borderColor: theme.palette.border,
+                  backgroundColor: theme.isLight
+                    ? 'rgba(15, 23, 42, 0.03)'
+                    : 'rgba(255, 255, 255, 0.03)',
+                }}
               >
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-medium">{lastAudioBlob.filename}</p>
-                  <p className="text-[11px]" style={{ color: theme.palette.textMuted }}>
-                    Latest raw recording · {(lastAudioBlob.blob.size / (1024 * 1024)).toFixed(2)} MB
-                  </p>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold">{pendingAudio.filename}</p>
+                    <p className="text-xs" style={{ color: theme.palette.textMuted }}>
+                      {pendingAudio.result.sourceLabel}
+                      {pendingAudio.result.durationMs > 0
+                        ? ` · ${formatClock(pendingAudio.result.durationMs)}`
+                        : ''}
+                      {' · '}
+                      {(pendingAudio.result.blob.size / (1024 * 1024)).toFixed(2)} MB
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerDownload(
+                        pendingAudio.result.blob,
+                        pendingAudio.filename,
+                        pendingAudio.result.blob.type
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+                    style={{
+                      borderColor: theme.palette.border,
+                      color: theme.palette.textPrimary,
+                    }}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Save Audio
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    triggerDownload(lastAudioBlob.blob, lastAudioBlob.filename, lastAudioBlob.blob.type)
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
-                  style={{
-                    borderColor: theme.palette.border,
-                    color: theme.palette.textPrimary,
-                  }}
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Save Audio
-                </button>
+
+                <audio
+                  controls
+                  src={pendingAudio.previewUrl}
+                  className="h-9 w-full"
+                  aria-label="Recorded audio preview"
+                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isTranscribing}
+                    onClick={() => void transcribeAudioClip(pendingAudio, 'raw')}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-transform active:scale-[0.98] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    style={{
+                      backgroundColor: theme.palette.accent,
+                      color: theme.isLight ? '#f8fafc' : '#090c14',
+                    }}
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    Get Transcript Now
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isTranscribing}
+                    onClick={() => void transcribeAudioClip(pendingAudio, 'summary')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium disabled:opacity-50 whitespace-nowrap shrink-0"
+                    style={{
+                      borderColor: theme.palette.border,
+                      color: theme.palette.textPrimary,
+                    }}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Transcribe & Summarize
+                  </button>
+                  {pendingAudio.sessionId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const match = sessions.find((s) => s.id === pendingAudio.sessionId);
+                        if (match) setActiveSession(match);
+                        setView('raw');
+                      }}
+                      className="ml-auto text-xs font-medium hover:underline whitespace-nowrap shrink-0"
+                      style={{ color: theme.palette.accent }}
+                    >
+                      Open Saved Transcript
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1172,51 +1369,168 @@ export function NotesDrawer({
         )}
 
         {view === 'history' && (
-          <div>
-            {sessions.length === 0 ? (
-              <p className="py-12 text-center text-xs" style={{ color: theme.palette.textMuted }}>
-                Recorded meeting transcripts and note analyses will be saved here locally.
-              </p>
-            ) : (
-              <div className="divide-y" style={{ borderColor: theme.palette.border }}>
-                {sessions.map((s) => (
-                  <div
-                    key={s.id}
-                    className="flex items-center justify-between gap-3 py-3"
-                    style={{ borderColor: theme.palette.border }}
+          <div className="space-y-6">
+            <div>
+              <h3 className="mb-2.5 text-xs font-semibold" style={{ color: theme.palette.textMuted }}>
+                Recorded Sessions ({sessions.length})
+              </h3>
+              {sessions.length === 0 ? (
+                <p className="py-6 text-xs" style={{ color: theme.palette.textMuted }}>
+                  Recorded transcripts and note analyses will be saved here locally.
+                </p>
+              ) : (
+                <div className="divide-y" style={{ borderColor: theme.palette.border }}>
+                  {sessions.map((s) => {
+                    const wordCount = s.rawTranscript.trim().split(/\s+/).filter(Boolean).length;
+                    const summaryCount = Object.keys(s.analyses).length;
+                    return (
+                      <div
+                        key={s.id}
+                        className="flex flex-wrap items-center justify-between gap-2 py-3"
+                        style={{ borderColor: theme.palette.border }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSession(s);
+                            setView(summaryCount > 0 ? 'summary' : 'raw');
+                          }}
+                          className="min-w-[160px] flex-1 text-left"
+                        >
+                          <p className="truncate text-sm font-medium">{s.title}</p>
+                          <p className="text-xs" style={{ color: theme.palette.textMuted }}>
+                            {s.sourceLabel}
+                            {s.durationMs > 0 ? ` · ${formatClock(s.durationMs)}` : ''}
+                            {` · ${wordCount} words`}
+                            {summaryCount > 0 ? ` · ${summaryCount} summary` : ''}
+                            {` · ${formatActivityTime(s.createdAt)}`}
+                          </p>
+                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveSession(s);
+                              setView('raw');
+                            }}
+                            className="rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap"
+                            style={{
+                              borderColor: theme.palette.border,
+                              color: theme.palette.textPrimary,
+                            }}
+                          >
+                            Transcript
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveSession(s);
+                              setView('summary');
+                            }}
+                            className="rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap"
+                            style={{
+                              borderColor: theme.palette.border,
+                              color: theme.palette.accent,
+                            }}
+                          >
+                            Analyzer
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete ${s.title}`}
+                            onClick={() => {
+                              if (activeSession?.id === s.id) setActiveSession(null);
+                              onDeleteSession(s.id);
+                            }}
+                            className="rounded-md p-1.5 opacity-65 hover:opacity-100"
+                            style={{ color: theme.palette.textSecondary }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="border-t pt-5" style={{ borderColor: theme.palette.border }}>
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold" style={{ color: theme.palette.textMuted }}>
+                  Activity Log ({activityLog.length})
+                </h3>
+                {activityLog.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActivityLog(clearActivityLog())}
+                    className="text-[11px] font-medium hover:underline"
+                    style={{ color: theme.palette.textMuted }}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveSession(s);
-                        setView(Object.keys(s.analyses).length > 0 ? 'summary' : 'raw');
-                      }}
-                      className="min-w-0 flex-1 text-left"
-                    >
-                      <p className="truncate text-sm font-medium">{s.title}</p>
-                      <p className="text-xs" style={{ color: theme.palette.textMuted }}>
-                        {s.sourceLabel}
-                        {s.durationMs > 0 ? ` · ${formatClock(s.durationMs)}` : ''}
-                        {' · '}
-                        {new Date(s.createdAt).toLocaleDateString()}
-                      </p>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Delete ${s.title}`}
-                      onClick={() => {
-                        if (activeSession?.id === s.id) setActiveSession(null);
-                        onDeleteSession(s.id);
-                      }}
-                      className="rounded-md p-2 opacity-65 hover:opacity-100"
-                      style={{ color: theme.palette.textSecondary }}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
+                    Clear Log
+                  </button>
+                )}
               </div>
-            )}
+
+              {activityLog.length === 0 ? (
+                <p className="py-4 text-xs" style={{ color: theme.palette.textMuted }}>
+                  Recording starts, saved clips, uploads, transcriptions, summaries, and errors will appear here automatically.
+                </p>
+              ) : (
+                <div className="divide-y" style={{ borderColor: theme.palette.border }}>
+                  {activityLog.map((entry) => {
+                    const linkedSession = entry.sessionId
+                      ? sessions.find((s) => s.id === entry.sessionId)
+                      : null;
+                    const isError = entry.type === 'error';
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-start justify-between gap-3 py-2.5 text-xs"
+                        style={{ borderColor: theme.palette.border }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span
+                              className="font-semibold"
+                              style={{
+                                color: isError
+                                  ? theme.isLight
+                                    ? '#be123c'
+                                    : '#fda4af'
+                                  : theme.palette.accent,
+                              }}
+                            >
+                              {formatActivityTypeLabel(entry.type)}
+                            </span>
+                            <span className="font-medium truncate">{entry.title}</span>
+                          </div>
+                          <p
+                            className="mt-0.5 break-words text-[11px]"
+                            style={{ color: theme.palette.textMuted }}
+                          >
+                            {entry.detail} · {formatActivityTime(entry.timestamp)}
+                          </p>
+                        </div>
+                        {linkedSession && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveSession(linkedSession);
+                              setView(entry.type === 'summary_ready' ? 'summary' : 'raw');
+                            }}
+                            className="shrink-0 text-[11px] font-medium hover:underline"
+                            style={{ color: theme.palette.accent }}
+                          >
+                            Open
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

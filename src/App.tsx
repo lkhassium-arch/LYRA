@@ -13,7 +13,6 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { CodeExportDrawer } from './components/CodeExportDrawer';
 import {
   LyricStage,
   type CaptionMode,
@@ -51,7 +50,7 @@ import {
   type VibeMoodId,
 } from './engine/vibeTypes';
 
-type ActivePanel = 'none' | 'lyrics' | 'notes' | 'themes' | 'code';
+type ActivePanel = 'none' | 'lyrics' | 'notes' | 'themes';
 
 const STORAGE_CONFIG_KEY = 'lyravibe:config:v1';
 const STORAGE_SHEETS_KEY = 'lyravibe:sheets:v1';
@@ -972,15 +971,6 @@ export default function App() {
             >
               Themes
             </button>
-            <button
-              type="button"
-              onClick={() => setActivePanel((p) => (p === 'code' ? 'none' : 'code'))}
-              className={`whitespace-nowrap shrink-0 transition-opacity hover:opacity-100 ${
-                activePanel === 'code' ? 'opacity-100 underline underline-offset-8' : 'opacity-65'
-              }`}
-            >
-              Code
-            </button>
           </nav>
 
           <div className="shrink-0">
@@ -1387,15 +1377,6 @@ export default function App() {
             setStageOffset({ x: 0, y: 0 });
             setLineOffsets({});
           }}
-        />
-      )}
-
-      {activePanel === 'code' && (
-        <CodeExportDrawer
-          theme={activeTheme}
-          config={config}
-          lockedMood={lockedMood}
-          onClose={() => setActivePanel('none')}
         />
       )}
     </div>
