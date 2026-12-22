@@ -1,11 +1,26 @@
 import { useRef, useState } from 'react';
-import { Download, Mic, Trash2, Upload, X } from 'lucide-react';
+import {
+  Download,
+  ExternalLink,
+  Loader2,
+  Mic,
+  Monitor,
+  Pause,
+  Play,
+  RotateCcw,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { DEMO_TRACKS, type DemoTrack } from '../engine/demoSynth';
 import { exportToLrc, formatClock, parseLyrics } from '../engine/lrcParser';
 import { exportAsPdf, exportAsWordDocx } from '../engine/docExports';
 import { plainTextToSafeHtml } from '../engine/googleWorkspace';
 import { isSpeechRecognitionSupported } from '../engine/speechLyrics';
+import { lookupSyncedLyrics, type SyncedLyricsLookupResult } from '../engine/youtubeLyrics';
 import type { LyricLine, LyricSheet, VibeTheme } from '../engine/vibeTypes';
+import type { CaptionMode } from './LyricStage';
 import { GoogleExportControls } from './GoogleExportControls';
 
 interface LyricsStudioDrawerProps {
@@ -17,6 +32,11 @@ interface LyricsStudioDrawerProps {
   currentTimeMs: number;
   durationMs: number;
   liveCaptionsActive: boolean;
+  captionMode: CaptionMode;
+  syncOffsetMs: number;
+  isFloatingOpen: boolean;
+  floatingSupported: boolean;
+  isSyncedClockPlaying: boolean;
   savedSheets: LyricSheet[];
   driveUserEmail: string | null;
   driveToken: string | null;
@@ -27,6 +47,13 @@ interface LyricsStudioDrawerProps {
   onClose: () => void;
   onApplyLyrics: (title: string, artist: string, lines: LyricLine[]) => void;
   onToggleLiveCaptions: () => void;
+  onChangeCaptionMode: (mode: CaptionMode) => void;
+  onNudgeSyncOffset: (deltaMs: number) => void;
+  onResetSyncOffset: () => void;
+  onToggleFloating: () => void;
+  onStartSyncedLyricsClock: (durationMs: number) => void;
+  onToggleSyncedClock: () => void;
+  onConnectTabAudio: () => void;
   onSaveSheet: (title: string, artist: string, lines: LyricLine[]) => void;
   onLoadSheet: (sheet: LyricSheet) => void;
   onDeleteSheet: (id: string) => void;
@@ -43,6 +70,11 @@ export function LyricsStudioDrawer({
   currentTimeMs,
   durationMs,
   liveCaptionsActive,
+  captionMode,
+  syncOffsetMs,
+  isFloatingOpen,
+  floatingSupported,
+  isSyncedClockPlaying,
   savedSheets,
   driveUserEmail,
   driveToken,
@@ -53,6 +85,13 @@ export function LyricsStudioDrawer({
   onClose,
   onApplyLyrics,
   onToggleLiveCaptions,
+  onChangeCaptionMode,
+  onNudgeSyncOffset,
+  onResetSyncOffset,
+  onToggleFloating,
+  onStartSyncedLyricsClock,
+  onToggleSyncedClock,
+  onConnectTabAudio,
   onSaveSheet,
   onLoadSheet,
   onDeleteSheet,
@@ -63,10 +102,17 @@ export function LyricsStudioDrawer({
   const [titleInput, setTitleInput] = useState(trackTitle);
   const [artistInput, setArtistInput] = useState(trackArtist);
   const [rawText, setRawText] = useState(() => exportToLrc(lines));
-  const [tab, setTab] = useState<'editor' | 'sync' | 'library'>('editor');
+  const [tab, setTab] = useState<'youtube' | 'editor' | 'sync' | 'library'>('youtube');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [ytInput, setYtInput] = useState('');
+  const [isLookingUp, setIsLookingUp] = useState(false);
+  const [ytError, setYtError] = useState<string | null>(null);
+  const [ytMatch, setYtMatch] = useState<SyncedLyricsLookupResult | null>(null);
+  const [thumbFailed, setThumbFailed] = useState(false);
 
   const speechSupported = isSpeechRecognitionSupported();
+  const offsetSec = syncOffsetMs / 1000;
+  const offsetLabel = `${offsetSec >= 0 ? '+' : ''}${offsetSec.toFixed(1)}s`;
 
   const flashStatus = (msg: string) => {
     setStatusMsg(msg);
@@ -128,6 +174,60 @@ export function LyricsStudioDrawer({
     flashStatus('Downloaded .lrc file');
   };
 
+  const handleYouTubeLookup = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const input = ytInput.trim();
+    if (!input) {
+      setYtError('Paste a YouTube link or type a song title and artist.');
+      return;
+    }
+
+    setYtError(null);
+    setIsLookingUp(true);
+    setThumbFailed(false);
+    try {
+      const looksLikeUrl =
+        /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(input) ||
+        /^[A-Za-z0-9_-]{11}$/.test(input);
+      const result = await lookupSyncedLyrics(
+        looksLikeUrl ? { url: input } : { query: input }
+      );
+      setYtMatch(result);
+
+      const fallbackDurationMs =
+        typeof result.durationSec === 'number' && result.durationSec > 0
+          ? result.durationSec * 1000
+          : durationMs > 0
+            ? durationMs
+            : 180000;
+      const chosenLyrics = result.syncedLyrics || result.plainLyrics || '';
+
+      setTitleInput(result.title);
+      setArtistInput(result.artist || 'YouTube');
+      if (chosenLyrics) {
+        setRawText(chosenLyrics);
+        const parsed = parseLyrics(chosenLyrics, fallbackDurationMs);
+        onApplyLyrics(result.title, result.artist || 'YouTube', parsed.lines);
+        onStartSyncedLyricsClock(fallbackDurationMs);
+        flashStatus(
+          result.syncedLyrics
+            ? `Synced ${parsed.lines.length} timed lines for "${result.title}"`
+            : `Loaded ${parsed.lines.length} plain lines (auto-spaced)`
+        );
+      } else {
+        setYtError(
+          `Found "${result.title}", but no public lyrics match yet. Try editing the song title + artist or paste lyrics in Edit.`
+        );
+      }
+    } catch (err) {
+      setYtError(
+        err instanceof Error ? err.message : 'Could not fetch synced lyrics right now.'
+      );
+    } finally {
+      setIsLookingUp(false);
+    }
+  };
+
   return (
     <aside
       aria-label="Lyrics studio"
@@ -145,7 +245,7 @@ export function LyricsStudioDrawer({
         <div>
           <h2 className="text-base font-semibold tracking-tight">Lyrics Studio</h2>
           <p className="text-xs" style={{ color: theme.palette.textMuted }}>
-            Paste text, import .lrc, tap-sync, or turn on live captions
+            YouTube pre-sync, floating glass captions, .lrc import, and tap-sync
           </p>
         </div>
         <button
@@ -161,18 +261,25 @@ export function LyricsStudioDrawer({
 
       {/* Mode segmented tabs */}
       <div
-        className="flex items-center gap-1 border-b px-6 py-2.5"
+        className="flex items-center gap-1 border-b px-5 py-2.5 overflow-x-auto"
         style={{ borderColor: theme.palette.border }}
       >
-        {(['editor', 'sync', 'library'] as const).map((item) => {
+        {(['youtube', 'editor', 'sync', 'library'] as const).map((item) => {
           const active = tab === item;
-          const label = item === 'editor' ? 'Edit & Import' : item === 'sync' ? 'Tap Sync' : 'Sessions';
+          const label =
+            item === 'youtube'
+              ? 'YouTube'
+              : item === 'editor'
+                ? 'Edit'
+                : item === 'sync'
+                  ? 'Tap Sync'
+                  : 'Saved';
           return (
             <button
               key={item}
               type="button"
               onClick={() => setTab(item)}
-              className="rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+              className="rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
               style={{
                 backgroundColor: active ? theme.palette.accent : 'transparent',
                 color: active
@@ -192,7 +299,11 @@ export function LyricsStudioDrawer({
             type="button"
             onClick={onToggleLiveCaptions}
             disabled={!speechSupported}
-            title={speechSupported ? 'Stream microphone speech into lyrics' : 'Speech recognition unavailable in this browser'}
+            title={
+              speechSupported
+                ? 'Stream microphone speech into lyrics'
+                : 'Speech recognition unavailable in this browser'
+            }
             className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 whitespace-nowrap shrink-0"
             style={{
               borderColor: liveCaptionsActive ? theme.palette.accent : theme.palette.border,
@@ -200,12 +311,261 @@ export function LyricsStudioDrawer({
             }}
           >
             <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-            {liveCaptionsActive ? 'Captions On' : 'Live Captions'}
+            {liveCaptionsActive ? 'Mic On' : 'Live Mic'}
           </button>
         </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-6 py-5 code-scroll">
+        {tab === 'youtube' && (
+          <div className="space-y-5">
+            <form onSubmit={(e) => void handleYouTubeLookup(e)} className="space-y-3">
+              <label className="block">
+                <span className="mb-1.5 block text-xs" style={{ color: theme.palette.textMuted }}>
+                  YouTube link or Artist + Song
+                </span>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={ytInput}
+                    onChange={(e) => setYtInput(e.target.value)}
+                    placeholder="https://youtube.com/watch?v=... or Artist - Song"
+                    className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2 text-sm focus:outline-none"
+                    style={{
+                      borderColor: theme.palette.border,
+                      color: theme.palette.textPrimary,
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={isLookingUp}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-transform active:scale-[0.98] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    style={{
+                      backgroundColor: theme.palette.accent,
+                      color: theme.isLight ? '#f8fafc' : '#090c14',
+                    }}
+                  >
+                    {isLookingUp ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    Sync
+                  </button>
+                </div>
+              </label>
+              <p className="text-xs leading-relaxed" style={{ color: theme.palette.textMuted }}>
+                Loads pre-synced timestamps ahead of playback so upcoming lyrics are ready before they are sung—faster than speech-only captions.
+              </p>
+            </form>
+
+            {ytError && (
+              <p className="text-xs font-medium text-rose-400" role="alert">
+                {ytError}
+              </p>
+            )}
+
+            {ytMatch && (
+              <div
+                className="flex items-center gap-3 rounded-xl border p-3"
+                style={{
+                  borderColor: theme.palette.border,
+                  backgroundColor: theme.isLight
+                    ? 'rgba(15, 23, 42, 0.04)'
+                    : 'rgba(255, 255, 255, 0.04)',
+                }}
+              >
+                {ytMatch.thumbnailUrl &&
+                  ytMatch.thumbnailUrl.startsWith('https://') &&
+                  !thumbFailed && (
+                    <img
+                      src={ytMatch.thumbnailUrl}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      onError={() => setThumbFailed(true)}
+                      className="h-12 w-16 rounded-lg object-cover shrink-0"
+                    />
+                  )}
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-semibold">{ytMatch.title}</p>
+                  <p className="truncate text-xs" style={{ color: theme.palette.textMuted }}>
+                    {ytMatch.artist || 'Unknown Artist'}
+                    {ytMatch.durationSec ? ` · ${formatClock(ytMatch.durationSec * 1000)}` : ''}
+                    {' · '}
+                    {ytMatch.syncedLyrics
+                      ? 'Pre-synced (.lrc)'
+                      : ytMatch.plainLyrics
+                        ? 'Plain lyrics'
+                        : 'No lyrics found'}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Playback & tab audio pairing */}
+            <div
+              className="space-y-3 border-t pt-4"
+              style={{ borderColor: theme.palette.border }}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onToggleSyncedClock}
+                  disabled={lines.length === 0}
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium disabled:opacity-40 whitespace-nowrap shrink-0"
+                  style={{
+                    borderColor: isSyncedClockPlaying ? theme.palette.accent : theme.palette.border,
+                    color: isSyncedClockPlaying ? theme.palette.accent : theme.palette.textPrimary,
+                  }}
+                >
+                  {isSyncedClockPlaying ? (
+                    <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {isSyncedClockPlaying ? 'Pause Timer' : 'Start Timer'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onConnectTabAudio}
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0"
+                  style={{
+                    borderColor: theme.palette.border,
+                    color: theme.palette.textPrimary,
+                  }}
+                >
+                  <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
+                  Match YouTube Tab Audio
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed" style={{ color: theme.palette.textMuted }}>
+                Share the YouTube tab audio so the glass blur and background colors react to the song while pre-synced lyrics stay locked to your timer.
+              </p>
+            </div>
+
+            {/* Fine timing offset */}
+            <div
+              className="space-y-2 border-t pt-4"
+              style={{ borderColor: theme.palette.border }}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium" style={{ color: theme.palette.textSecondary }}>
+                  Timing Offset
+                </span>
+                <span
+                  className="font-[family-name:var(--font-mono)] text-xs tabular-nums"
+                  style={{ color: theme.palette.accent }}
+                >
+                  {offsetLabel}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { label: '-0.5s', delta: -500 },
+                  { label: '-0.1s', delta: -100 },
+                  { label: '+0.1s', delta: 100 },
+                  { label: '+0.5s', delta: 500 },
+                ].map((btn) => (
+                  <button
+                    key={btn.label}
+                    type="button"
+                    onClick={() => onNudgeSyncOffset(btn.delta)}
+                    className="rounded-md border px-2.5 py-1.5 font-[family-name:var(--font-mono)] text-xs font-medium whitespace-nowrap shrink-0"
+                    style={{
+                      borderColor: theme.palette.border,
+                      color: theme.palette.textPrimary,
+                    }}
+                  >
+                    {btn.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={onResetSyncOffset}
+                  className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+                  style={{
+                    borderColor: theme.palette.border,
+                    color: theme.palette.textSecondary,
+                  }}
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  Reset
+                </button>
+              </div>
+            </div>
+
+            {/* Display mode + Floating Chrome window */}
+            <div
+              className="space-y-3 border-t pt-4"
+              style={{ borderColor: theme.palette.border }}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-medium" style={{ color: theme.palette.textSecondary }}>
+                  Stage Style
+                </span>
+                <div
+                  className="flex rounded-lg border p-0.5"
+                  style={{ borderColor: theme.palette.border }}
+                >
+                  {(
+                    [
+                      { id: 'glass', label: 'Glass Bar' },
+                      { id: 'stage', label: 'Full Stage' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = captionMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangeCaptionMode(opt.id)}
+                        className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                        style={{
+                          backgroundColor: active ? theme.palette.accent : 'transparent',
+                          color: active
+                            ? theme.isLight
+                              ? '#f8fafc'
+                              : '#090c14'
+                            : theme.palette.textSecondary,
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={onToggleFloating}
+                disabled={!floatingSupported}
+                className="flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-xs font-semibold transition-transform active:scale-[0.98] disabled:opacity-40"
+                style={{
+                  backgroundColor: isFloatingOpen ? 'transparent' : theme.palette.accent,
+                  borderWidth: isFloatingOpen ? 1 : 0,
+                  borderColor: theme.palette.accent,
+                  color: isFloatingOpen
+                    ? theme.palette.accent
+                    : theme.isLight
+                      ? '#f8fafc'
+                      : '#090c14',
+                }}
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                {isFloatingOpen ? 'Close Floating Window' : 'Float Over Chrome'}
+              </button>
+
+              <p className="text-xs leading-relaxed" style={{ color: theme.palette.textMuted }}>
+                {floatingSupported
+                  ? 'Opens an always-on-top frosted-glass mini window you can drag over YouTube or any other tab in Chrome.'
+                  : 'Floating mini-window requires desktop Chrome or Edge (Document Picture-in-Picture). Use Glass Bar inside this tab instead.'}
+              </p>
+            </div>
+          </div>
+        )}
+
         {tab === 'editor' && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-3">

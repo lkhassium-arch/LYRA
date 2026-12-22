@@ -266,6 +266,145 @@ async function createApp() {
     }
   });
 
+  // GET /api/lyrics/youtube -> Fetch YouTube video metadata (oEmbed) + synced LRCLIB lyrics
+  const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+  const YT_HOSTS = new Set([
+    'youtube.com',
+    'www.youtube.com',
+    'm.youtube.com',
+    'music.youtube.com',
+    'youtu.be',
+  ]);
+
+  const extractYtId = (rawUrl: string): string | null => {
+    const trimmed = rawUrl.trim();
+    if (YT_ID_RE.test(trimmed)) return trimmed;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    } catch {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!YT_HOSTS.has(host)) return null;
+    let id = '';
+    if (host === 'youtu.be') {
+      id = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
+    } else if (
+      parsed.pathname.startsWith('/shorts/') ||
+      parsed.pathname.startsWith('/embed/') ||
+      parsed.pathname.startsWith('/live/')
+    ) {
+      id = parsed.pathname.split('/')[2] ?? '';
+    } else {
+      id = parsed.searchParams.get('v') ?? '';
+    }
+    return YT_ID_RE.test(id) ? id : null;
+  };
+
+  const cleanSongMeta = (rawTitle: string, rawAuthor = '') => {
+    const cleaned = rawTitle
+      .replace(/\s*[\(\[](?:official\s*)?(?:music\s*)?(?:video|audio|lyric(?:s)?|visualizer|mv|hd|4k|remaster(?:ed)?|live|performance|explicit|clean|prod\.?[^\)\]]*)[\)\]]/gi, '')
+      .replace(/\s*\|\s*.*$/, '')
+      .replace(/\s+(?:ft\.?|feat\.?)\s+[^-\(\[]+/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    const authorClean = rawAuthor
+      .replace(/\s*-\s*topic$/i, '')
+      .replace(/\s*vevo$/i, '')
+      .replace(/\s*official$/i, '')
+      .trim();
+    const split = cleaned.match(/^(.+?)\s[-–—]\s(.+)$/);
+    if (split) return { artist: split[1].trim(), track: split[2].trim() };
+    return { artist: authorClean, track: cleaned || rawTitle.trim() };
+  };
+
+  const queryLrcLib = async (track: string, artist: string) => {
+    const q = [artist, track].filter(Boolean).join(' ').trim();
+    if (!q) return null;
+    const r = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
+      headers: { 'User-Agent': 'Lyravibe/1.0' },
+    });
+    if (!r.ok) return null;
+    const items = (await r.json()) as Array<{
+      trackName?: string;
+      artistName?: string;
+      duration?: number;
+      syncedLyrics?: string | null;
+      plainLyrics?: string | null;
+    }>;
+    if (!Array.isArray(items) || items.length === 0) return null;
+    return (
+      items.find((i) => typeof i.syncedLyrics === 'string' && i.syncedLyrics.trim().length > 0) ??
+      items[0]
+    );
+  };
+
+  app.get('/api/lyrics/youtube', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!rawUrl && !rawQuery) {
+      res.status(400).json({ error: 'Provide a YouTube link or a song search query.' });
+      return;
+    }
+
+    try {
+      let videoId: string | undefined;
+      let title = rawQuery;
+      let artist = '';
+      let thumbnailUrl: string | undefined;
+
+      if (rawUrl) {
+        const id = extractYtId(rawUrl);
+        if (!id) {
+          res.status(400).json({ error: 'Please paste a valid YouTube or YouTube Music link.' });
+          return;
+        }
+        videoId = id;
+        const canonical = `https://www.youtube.com/watch?v=${id}`;
+        const oembedRes = await fetch(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(canonical)}&format=json`
+        );
+        if (!oembedRes.ok) {
+          res.status(404).json({ error: 'Could not read that YouTube video title. Try searching by Artist and Song instead.' });
+          return;
+        }
+        const meta = (await oembedRes.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        const cleaned = cleanSongMeta(meta.title ?? '', meta.author_name ?? '');
+        title = cleaned.track;
+        artist = cleaned.artist;
+        thumbnailUrl = meta.thumbnail_url;
+      } else {
+        const cleaned = cleanSongMeta(rawQuery);
+        title = cleaned.track;
+        artist = cleaned.artist;
+      }
+
+      let match = await queryLrcLib(title, artist);
+      if (!match && artist) {
+        match = await queryLrcLib(title, '');
+      }
+
+      res.json({
+        title: match?.trackName || title,
+        artist: match?.artistName || artist || 'Unknown Artist',
+        videoId,
+        durationSec: typeof match?.duration === 'number' ? Math.round(match.duration) : undefined,
+        syncedLyrics: match?.syncedLyrics ?? null,
+        plainLyrics: match?.plainLyrics ?? null,
+        source: match && (match.syncedLyrics || match.plainLyrics) ? 'lrclib' : 'none',
+        thumbnailUrl,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lookup failed.';
+      res.status(502).json({ error: msg.slice(0, 200) });
+    }
+  });
+
   // Frontend middleware / static serving
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

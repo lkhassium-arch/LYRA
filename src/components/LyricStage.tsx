@@ -5,6 +5,7 @@ import type { AudioSourceType, LyricLine, VibeTheme } from '../engine/vibeTypes'
 
 export type LyricAlign = 'left' | 'center' | 'right';
 export type LyricDragMode = 'block' | 'freeform';
+export type CaptionMode = 'stage' | 'glass';
 
 export interface StageOffset {
   x: number;
@@ -23,12 +24,15 @@ interface LyricStageProps {
   trackArtist: string;
   beatScale: number;
   zenMode: boolean;
+  captionMode: CaptionMode;
+  syncOffsetMs: number;
   stageOffset: StageOffset;
   textAlign: LyricAlign;
   dragMode: LyricDragMode;
   lineOffsets: Record<string, StageOffset>;
   onStageOffsetChange: (next: StageOffset) => void;
   onLineOffsetChange: (id: string, next: StageOffset) => void;
+  onNudgeSyncOffset: (deltaMs: number) => void;
   onResetPositions: () => void;
   onSelectLine: (timeMs: number) => void;
   onStartDemoTrack: (track: DemoTrack) => void;
@@ -56,12 +60,15 @@ export function LyricStage({
   trackArtist,
   beatScale,
   zenMode,
+  captionMode,
+  syncOffsetMs,
   stageOffset,
   textAlign,
   dragMode,
   lineOffsets,
   onStageOffsetChange,
   onLineOffsetChange,
+  onNudgeSyncOffset,
   onResetPositions,
   onSelectLine,
   onStartDemoTrack,
@@ -120,7 +127,7 @@ export function LyricStage({
   }, [activeIndex, dragMode, isDraggingBlock]);
 
   const handleBlockPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragMode !== 'block') return;
+    if (captionMode !== 'glass' && dragMode !== 'block') return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     suppressClickRef.current = false;
     blockDragRef.current = {
@@ -340,6 +347,156 @@ export function LyricStage({
 
           {errorMessage && (
             <p className="mt-5 text-sm font-medium text-rose-400" role="alert">
+              {errorMessage}
+            </p>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  // Adaptive frosted-glass caption bar mode (Google Live Captions style, faster with next-line preview)
+  if (captionMode === 'glass') {
+    const activeLine =
+      activeIndex >= 0 && lines[activeIndex] ? lines[activeIndex] : null;
+    const nextLine =
+      activeIndex >= 0 && lines[activeIndex + 1]
+        ? lines[activeIndex + 1]
+        : activeIndex === -1 && lines[0]
+          ? lines[0]
+          : null;
+    const primaryText =
+      (liveCaptionsActive && liveInterim) ||
+      activeLine?.text ||
+      (lines.length > 0 ? lines[0].text : 'Ready for live captions or YouTube sync');
+    const previewText =
+      liveCaptionsActive && liveInterim
+        ? activeLine?.text ?? ''
+        : nextLine && nextLine.text !== primaryText
+          ? nextLine.text
+          : '';
+    const offsetSec = syncOffsetMs / 1000;
+    const offsetFormatted = `${offsetSec >= 0 ? '+' : ''}${offsetSec.toFixed(1)}s`;
+    const glassAlignClass =
+      textAlign === 'left'
+        ? 'text-left items-start'
+        : textAlign === 'right'
+          ? 'text-right items-end'
+          : 'text-center items-center';
+
+    return (
+      <section className="relative z-10 flex h-screen w-full flex-col items-center justify-end px-6 pb-28 pt-24">
+        <div
+          className={`group relative w-full max-w-2xl rounded-2xl border px-6 py-4 backdrop-blur-2xl select-none touch-none shadow-2xl ${
+            isDraggingBlock ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+          style={{
+            transform: `translate3d(${stageOffset.x}px, ${stageOffset.y}px, 0) scale(${
+              beatScale > 1.005 ? (1 + (beatScale - 1) * 0.35).toFixed(4) : '1'
+            })`,
+            transition: isDraggingBlock
+              ? 'background-color 600ms ease, border-color 500ms ease'
+              : 'transform 220ms cubic-bezier(0.16, 1, 0.3, 1), background-color 600ms ease, border-color 500ms ease',
+            backgroundColor: theme.isLight
+              ? 'rgba(246, 247, 244, 0.66)'
+              : 'rgba(10, 14, 24, 0.56)',
+            borderColor: theme.palette.border,
+            boxShadow: theme.isLight
+              ? '0 24px 60px rgba(15, 23, 42, 0.16)'
+              : `0 24px 64px rgba(0, 0, 0, 0.42), 0 0 40px ${theme.palette.orbPrimary}`,
+          }}
+          onPointerDown={handleBlockPointerDown}
+          onPointerMove={handleBlockPointerMove}
+          onPointerUp={handleBlockPointerEnd}
+          onPointerCancel={handleBlockPointerEnd}
+          onDoubleClick={onResetPositions}
+          title="Drag anywhere · Double-click to center"
+        >
+          {/* Compact bar header with track title and live sync offset */}
+          <div
+            className="mb-2 flex items-center justify-between gap-3 text-[11px] opacity-70 transition-opacity duration-200 group-hover:opacity-100"
+            style={{ color: theme.palette.textMuted }}
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Move className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span className="truncate font-medium">
+                {trackTitle} · {theme.name}
+              </span>
+            </div>
+            <div
+              className="flex shrink-0 items-center gap-1"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => onNudgeSyncOffset(-500)}
+                className="rounded border px-1.5 py-0.5 font-semibold transition-opacity hover:opacity-100 opacity-80"
+                style={{
+                  borderColor: theme.palette.border,
+                  color: theme.palette.textPrimary,
+                }}
+                title="Show lyrics earlier (-0.5s)"
+              >
+                -0.5s
+              </button>
+              <span
+                className="min-w-[36px] text-center font-[family-name:var(--font-mono)] tabular-nums"
+                style={{ color: theme.palette.textSecondary }}
+              >
+                {offsetFormatted}
+              </span>
+              <button
+                type="button"
+                onClick={() => onNudgeSyncOffset(500)}
+                className="rounded border px-1.5 py-0.5 font-semibold transition-opacity hover:opacity-100 opacity-80"
+                style={{
+                  borderColor: theme.palette.border,
+                  color: theme.palette.textPrimary,
+                }}
+                title="Show lyrics later (+0.5s)"
+              >
+                +0.5s
+              </button>
+              {hasMoved && (
+                <button
+                  type="button"
+                  onClick={onResetPositions}
+                  className="ml-1 rounded p-0.5 hover:opacity-100 opacity-80"
+                  style={{ color: theme.palette.accent }}
+                  aria-label="Center glass caption bar"
+                  title="Center bar"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className={`flex flex-col gap-1.5 overflow-hidden ${glassAlignClass}`}>
+            <p
+              key={`${activeIndex}-${primaryText}`}
+              className={`${fontClass} caption-slide-in w-full text-balance text-[clamp(1.35rem,2.7vw,2.1rem)] font-semibold leading-[1.2] tracking-[-0.02em]`}
+              style={{
+                color:
+                  liveCaptionsActive && liveInterim
+                    ? theme.palette.accent
+                    : theme.palette.textPrimary,
+              }}
+            >
+              {primaryText}
+            </p>
+            {previewText && (
+              <p
+                className="w-full truncate text-sm font-normal transition-opacity duration-300"
+                style={{ color: theme.palette.textSecondary, opacity: 0.62 }}
+              >
+                Next: {previewText}
+              </p>
+            )}
+          </div>
+
+          {errorMessage && (
+            <p className="mt-2 text-center text-xs font-medium text-rose-400" role="alert">
               {errorMessage}
             </p>
           )}

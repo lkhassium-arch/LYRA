@@ -6,6 +6,7 @@ import {
   Monitor,
   Music,
   Pause,
+  PictureInPicture2,
   Play,
   Square,
   Upload,
@@ -15,6 +16,7 @@ import {
 import { CodeExportDrawer } from './components/CodeExportDrawer';
 import {
   LyricStage,
+  type CaptionMode,
   type LyricAlign,
   type LyricDragMode,
   type StageOffset,
@@ -24,6 +26,10 @@ import { NotesDrawer } from './components/NotesDrawer';
 import { ThemesDrawer } from './components/ThemesDrawer';
 import { VibeCanvas } from './components/VibeCanvas';
 import { DEMO_TRACKS, DemoSynthPlayer, type DemoTrack } from './engine/demoSynth';
+import {
+  FloatingGlassCaptions,
+  isFloatingCaptionsSupported,
+} from './engine/floatingCaptions';
 import {
   clearCachedDriveToken,
   googleSignInForDrive,
@@ -56,12 +62,14 @@ interface SavedLayout {
   stageOffset: StageOffset;
   textAlign: LyricAlign;
   dragMode: LyricDragMode;
+  captionMode: CaptionMode;
 }
 
 const DEFAULT_LAYOUT: SavedLayout = {
   stageOffset: { x: 0, y: 0 },
   textAlign: 'center',
   dragMode: 'block',
+  captionMode: 'stage',
 };
 
 function loadSavedLayout(): SavedLayout {
@@ -79,6 +87,7 @@ function loadSavedLayout(): SavedLayout {
           ? parsed.textAlign
           : 'center',
       dragMode: parsed.dragMode === 'freeform' ? 'freeform' : 'block',
+      captionMode: parsed.captionMode === 'glass' ? 'glass' : 'stage',
     };
   } catch {
     return DEFAULT_LAYOUT;
@@ -139,6 +148,10 @@ export default function App() {
   const metricsRef = useRef<VibeMetrics>(EMPTY_METRICS);
   const lastMoodSwitchRef = useRef<number>(0);
   const captionStartRef = useRef<number>(0);
+  const floatingRef = useRef<FloatingGlassCaptions>(new FloatingGlassCaptions());
+  const syncedClockStartRef = useRef<number>(0);
+  const syncedClockOffsetRef = useRef<number>(0);
+  const floatingTogglePlayRef = useRef<() => void>(() => {});
 
   const [config, setConfig] = useState<VibeEngineConfig>(() => loadSavedConfig());
   const [savedSheets, setSavedSheets] = useState<LyricSheet[]>(() => loadSavedSheets());
@@ -171,16 +184,26 @@ export default function App() {
   const [stageOffset, setStageOffset] = useState<StageOffset>(initialLayout.stageOffset);
   const [textAlign, setTextAlign] = useState<LyricAlign>(initialLayout.textAlign);
   const [dragMode, setDragMode] = useState<LyricDragMode>(initialLayout.dragMode);
+  const [captionMode, setCaptionMode] = useState<CaptionMode>(initialLayout.captionMode);
+  const [syncOffsetMs, setSyncOffsetMs] = useState<number>(0);
+  const [isFloatingOpen, setIsFloatingOpen] = useState<boolean>(false);
+  const [isSyncedClockPlaying, setIsSyncedClockPlaying] = useState<boolean>(false);
+  const [hasSyncedClock, setHasSyncedClock] = useState<boolean>(false);
   const [lineOffsets, setLineOffsets] = useState<Record<string, StageOffset>>({});
   const [driveUserEmail, setDriveUserEmail] = useState<string | null>(null);
   const [driveToken, setDriveToken] = useState<string | null>(null);
   const [isSigningInDrive, setIsSigningInDrive] = useState<boolean>(false);
 
+  const floatingSupported = useMemo(() => isFloatingCaptionsSupported(), []);
   const activeMoodId: VibeMoodId = lockedMood === 'auto' ? autoMood : lockedMood;
   const activeTheme = useMemo(() => VIBE_THEMES[activeMoodId], [activeMoodId]);
+  const effectiveTimeMs = useMemo(
+    () => Math.max(0, currentTimeMs + syncOffsetMs),
+    [currentTimeMs, syncOffsetMs]
+  );
   const activeLyricIndex = useMemo(
-    () => findActiveLyricIndex(lines, currentTimeMs),
-    [lines, currentTimeMs]
+    () => findActiveLyricIndex(lines, effectiveTimeMs),
+    [lines, effectiveTimeMs]
   );
 
   // Persist user tuning config & saved lyric sheets locally
@@ -203,12 +226,12 @@ export default function App() {
 
   useEffect(() => {
     try {
-      const payload: SavedLayout = { stageOffset, textAlign, dragMode };
+      const payload: SavedLayout = { stageOffset, textAlign, dragMode, captionMode };
       localStorage.setItem(STORAGE_LAYOUT_KEY, JSON.stringify(payload));
     } catch {
       // Storage quota ignored
     }
-  }, [stageOffset, textAlign, dragMode]);
+  }, [stageOffset, textAlign, dragMode, captionMode]);
 
   useEffect(() => {
     try {
@@ -280,6 +303,8 @@ export default function App() {
     activeLyricIndex,
     sourceType,
     isListening,
+    isSyncedClockPlaying,
+    durationMs,
   });
   stateForLoopRef.current = {
     lockedMood,
@@ -289,6 +314,8 @@ export default function App() {
     activeLyricIndex,
     sourceType,
     isListening,
+    isSyncedClockPlaying,
+    durationMs,
   };
 
   // Initialize analyzer engine & 60fps sampling loop
@@ -307,7 +334,17 @@ export default function App() {
       const s = stateForLoopRef.current;
 
       // Update playback clock & lyric progress smoothly
-      if (s.isListening && s.sourceType === 'demo') {
+      if (s.isSyncedClockPlaying) {
+        const elapsed =
+          syncedClockOffsetRef.current + (performance.now() - syncedClockStartRef.current);
+        if (s.durationMs > 0 && elapsed >= s.durationMs) {
+          syncedClockOffsetRef.current = s.durationMs;
+          setCurrentTimeMs(s.durationMs);
+          setIsSyncedClockPlaying(false);
+        } else if (now - lastUiUpdate > 65) {
+          setCurrentTimeMs(elapsed);
+        }
+      } else if (s.isListening && s.sourceType === 'demo') {
         const ms = demoPlayerRef.current.getCurrentTimeMs();
         if (now - lastUiUpdate > 85) {
           setCurrentTimeMs(ms);
@@ -366,6 +403,7 @@ export default function App() {
       cancelAnimationFrame(rafId);
       demoPlayerRef.current.stop();
       captionRef.current.stop();
+      floatingRef.current.close();
       engine.destroy();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
@@ -383,12 +421,15 @@ export default function App() {
     setLiveInterim('');
     engineRef.current?.stop();
     setIsListening(false);
+    setIsSyncedClockPlaying(false);
   }, []);
 
   const startDemoTrack = useCallback(
     async (track: DemoTrack) => {
       setErrorMessage(null);
       stopAllAudio();
+      setHasSyncedClock(false);
+      setSyncOffsetMs(0);
       const idx = DEMO_TRACKS.findIndex((t) => t.id === track.id);
       if (idx >= 0) setActiveDemoIndex(idx);
 
@@ -467,35 +508,56 @@ export default function App() {
     }
   }, [startLiveCaptions, stopAllAudio]);
 
-  const connectSystemAudio = useCallback(async () => {
-    setErrorMessage(null);
-    stopAllAudio();
-    const engine = engineRef.current;
-    if (!engine) return;
-    try {
-      const stream = await engine.connectSystemAudio();
-      stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+  const connectSystemAudio = useCallback(
+    async (options?: { preserveLyrics?: boolean }) => {
+      setErrorMessage(null);
+      const keepLyrics = Boolean(options?.preserveLyrics || hasSyncedClock);
+      if (keepLyrics) {
+        demoPlayerRef.current.stop();
+        if (audioElRef.current) {
+          audioElRef.current.pause();
+        }
+        captionRef.current.stop();
+        setLiveCaptionsActive(false);
+        setLiveInterim('');
+        engineRef.current?.stop();
+        setIsListening(false);
+      } else {
         stopAllAudio();
-      });
-      setSourceType('system');
-      setTrackTitle('System / Tab Audio');
-      setTrackArtist('Live Shared Sound');
-      setDurationMs(0);
-      setCurrentTimeMs(0);
-      setIsListening(true);
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Could not capture tab or system audio. Try Chrome or Edge and enable "Share audio".';
-      setErrorMessage(message);
-    }
-  }, [stopAllAudio]);
+      }
+      const engine = engineRef.current;
+      if (!engine) return;
+      try {
+        const stream = await engine.connectSystemAudio();
+        stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+          engineRef.current?.stop();
+          setIsListening(false);
+        });
+        setSourceType('system');
+        if (!keepLyrics) {
+          setTrackTitle('System / Tab Audio');
+          setTrackArtist('Live Shared Sound');
+          setDurationMs(0);
+          setCurrentTimeMs(0);
+        }
+        setIsListening(true);
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Could not capture tab or system audio. Try Chrome or Edge and enable "Share audio".';
+        setErrorMessage(message);
+      }
+    },
+    [hasSyncedClock, stopAllAudio]
+  );
 
   const openAudioFile = useCallback(
     async (file: File) => {
       setErrorMessage(null);
       stopAllAudio();
+      setHasSyncedClock(false);
+      setSyncOffsetMs(0);
       const engine = engineRef.current;
       const el = audioElRef.current;
       if (!engine || !el) return;
@@ -525,8 +587,54 @@ export default function App() {
     [muted, stopAllAudio, volume]
   );
 
+  const handleNudgeSyncOffset = useCallback((deltaMs: number) => {
+    setSyncOffsetMs((prev) => Math.max(-15000, Math.min(15000, prev + deltaMs)));
+  }, []);
+
+  const handleResetSyncOffset = useCallback(() => {
+    setSyncOffsetMs(0);
+  }, []);
+
+  const handleStartSyncedLyricsClock = useCallback(
+    (nextDurationMs: number) => {
+      // Stop local demo/file audio so it doesn't clash, while preserving Tab Audio for reactive theme matching
+      demoPlayerRef.current.stop();
+      if (audioElRef.current) {
+        audioElRef.current.pause();
+      }
+      setDurationMs(nextDurationMs > 0 ? nextDurationMs : 180000);
+      setCurrentTimeMs(0);
+      setSyncOffsetMs(0);
+      syncedClockOffsetRef.current = 0;
+      syncedClockStartRef.current = performance.now();
+      setHasSyncedClock(true);
+      setIsSyncedClockPlaying(true);
+    },
+    []
+  );
+
+  const handleToggleSyncedClock = useCallback(() => {
+    if (isSyncedClockPlaying) {
+      const elapsed =
+        syncedClockOffsetRef.current + (performance.now() - syncedClockStartRef.current);
+      syncedClockOffsetRef.current = elapsed;
+      setCurrentTimeMs(elapsed);
+      setIsSyncedClockPlaying(false);
+    } else {
+      syncedClockOffsetRef.current =
+        durationMs > 0 && currentTimeMs >= durationMs ? 0 : currentTimeMs;
+      syncedClockStartRef.current = performance.now();
+      setHasSyncedClock(true);
+      setIsSyncedClockPlaying(true);
+    }
+  }, [currentTimeMs, durationMs, isSyncedClockPlaying]);
+
   const handleTogglePrimaryAudio = useCallback(() => {
-    if (isListening) {
+    if (hasSyncedClock && !isListening) {
+      handleToggleSyncedClock();
+    } else if (isListening && hasSyncedClock && sourceType === 'system') {
+      handleToggleSyncedClock();
+    } else if (isListening) {
       stopAllAudio();
     } else if (sourceType === 'file' && audioElRef.current?.src) {
       void (async () => {
@@ -541,18 +649,122 @@ export default function App() {
     } else {
       void startDemoTrack(DEMO_TRACKS[activeDemoIndex]);
     }
-  }, [activeDemoIndex, isListening, sourceType, startDemoTrack, stopAllAudio]);
+  }, [
+    activeDemoIndex,
+    handleToggleSyncedClock,
+    hasSyncedClock,
+    isListening,
+    sourceType,
+    startDemoTrack,
+    stopAllAudio,
+  ]);
+
+  floatingTogglePlayRef.current = handleTogglePrimaryAudio;
+
+  const handleToggleFloating = useCallback(async () => {
+    if (floatingRef.current.isOpen()) {
+      floatingRef.current.close();
+      setIsFloatingOpen(false);
+      return;
+    }
+    const activeLine =
+      activeLyricIndex >= 0 && lines[activeLyricIndex] ? lines[activeLyricIndex].text : '';
+    const nextLine =
+      activeLyricIndex >= 0 && lines[activeLyricIndex + 1]
+        ? lines[activeLyricIndex + 1].text
+        : activeLyricIndex === -1 && lines[0]
+          ? lines[0].text
+          : '';
+    try {
+      const opened = await floatingRef.current.open(
+        {
+          currentLine:
+            (liveCaptionsActive && liveInterim) ||
+            activeLine ||
+            (lines.length > 0 ? lines[0].text : 'Ready for YouTube sync or live captions'),
+          nextLine: liveCaptionsActive && liveInterim ? activeLine : nextLine,
+          trackTitle,
+          theme: activeTheme,
+          isPlaying: isSyncedClockPlaying || isListening,
+          offsetMs: syncOffsetMs,
+        },
+        {
+          onTogglePlay: () => floatingTogglePlayRef.current(),
+          onNudgeOffset: (delta) => handleNudgeSyncOffset(delta),
+          onClose: () => setIsFloatingOpen(false),
+        }
+      );
+      setIsFloatingOpen(opened);
+      if (!opened) {
+        setErrorMessage(
+          'Floating captions need desktop Chrome or Edge. Switch Stage Style to Glass Bar inside this tab.'
+        );
+      }
+    } catch {
+      setIsFloatingOpen(false);
+      setErrorMessage('Could not open floating window. Try allowing pop-ups or use Glass Bar.');
+    }
+  }, [
+    activeLyricIndex,
+    activeTheme,
+    handleNudgeSyncOffset,
+    isListening,
+    isSyncedClockPlaying,
+    lines,
+    liveCaptionsActive,
+    liveInterim,
+    syncOffsetMs,
+    trackTitle,
+  ]);
+
+  // Keep floating Chrome glass window synchronized with every line/theme/offset change
+  useEffect(() => {
+    if (!isFloatingOpen) return;
+    const activeLine =
+      activeLyricIndex >= 0 && lines[activeLyricIndex] ? lines[activeLyricIndex].text : '';
+    const nextLine =
+      activeLyricIndex >= 0 && lines[activeLyricIndex + 1]
+        ? lines[activeLyricIndex + 1].text
+        : activeLyricIndex === -1 && lines[0]
+          ? lines[0].text
+          : '';
+    floatingRef.current.update({
+      currentLine:
+        (liveCaptionsActive && liveInterim) ||
+        activeLine ||
+        (lines.length > 0 ? lines[0].text : 'Waiting for lyrics or sound...'),
+      nextLine: liveCaptionsActive && liveInterim ? activeLine : nextLine,
+      trackTitle,
+      theme: activeTheme,
+      isPlaying: isSyncedClockPlaying || isListening,
+      offsetMs: syncOffsetMs,
+    });
+  }, [
+    activeLyricIndex,
+    activeTheme,
+    isFloatingOpen,
+    isListening,
+    isSyncedClockPlaying,
+    lines,
+    liveCaptionsActive,
+    liveInterim,
+    syncOffsetMs,
+    trackTitle,
+  ]);
 
   const handleSeek = useCallback(
     (ms: number) => {
       setCurrentTimeMs(ms);
-      if (sourceType === 'demo') {
+      if (hasSyncedClock) {
+        syncedClockOffsetRef.current = ms;
+        syncedClockStartRef.current = performance.now();
+      } else if (sourceType === 'demo') {
         demoPlayerRef.current.seek(ms);
       } else if (sourceType === 'file' && audioElRef.current) {
         audioElRef.current.currentTime = ms / 1000;
       }
     },
-    [sourceType]
+    [hasSyncedClock, sourceType]
   );
 
   const handleToggleFullscreen = useCallback(async () => {
@@ -781,7 +993,7 @@ export default function App() {
                 color: activeTheme.isLight ? '#f8fafc' : '#090c14',
               }}
             >
-              {isListening ? 'Stop Audio' : 'Turn On Audio'}
+              {isListening ? 'Stop Audio' : isSyncedClockPlaying ? 'Pause Sync' : 'Turn On Audio'}
             </button>
           </div>
         </header>
@@ -801,6 +1013,8 @@ export default function App() {
           trackArtist={trackArtist}
           beatScale={beatScale}
           zenMode={zenMode}
+          captionMode={captionMode}
+          syncOffsetMs={syncOffsetMs}
           stageOffset={stageOffset}
           textAlign={textAlign}
           dragMode={dragMode}
@@ -809,12 +1023,13 @@ export default function App() {
           onLineOffsetChange={(id, next) =>
             setLineOffsets((prev) => ({ ...prev, [id]: next }))
           }
+          onNudgeSyncOffset={handleNudgeSyncOffset}
           onResetPositions={() => {
             setStageOffset({ x: 0, y: 0 });
             setLineOffsets({});
           }}
           onSelectLine={(ms) => {
-            if (sourceType === 'demo' || sourceType === 'file') {
+            if (hasSyncedClock || sourceType === 'demo' || sourceType === 'file') {
               handleSeek(ms);
             }
           }}
@@ -859,14 +1074,28 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleTogglePrimaryAudio}
-                aria-label={isListening ? 'Pause audio' : 'Play audio'}
+                aria-label={
+                  hasSyncedClock
+                    ? isSyncedClockPlaying
+                      ? 'Pause synced timer'
+                      : 'Resume synced timer'
+                    : isListening
+                      ? 'Pause audio'
+                      : 'Play audio'
+                }
                 className="flex h-9 w-9 items-center justify-center rounded-lg transition-transform active:scale-95 shrink-0"
                 style={{
                   backgroundColor: activeTheme.palette.accent,
                   color: activeTheme.isLight ? '#f8fafc' : '#090c14',
                 }}
               >
-                {isListening ? (
+                {hasSyncedClock && (isSyncedClockPlaying || !isListening) ? (
+                  isSyncedClockPlaying ? (
+                    <Pause className="h-4 w-4 fill-current" />
+                  ) : (
+                    <Play className="h-4 w-4 fill-current ml-0.5" />
+                  )
+                ) : isListening ? (
                   sourceType === 'microphone' || sourceType === 'system' ? (
                     <Square className="h-3.5 w-3.5 fill-current" />
                   ) : (
@@ -1005,6 +1234,29 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => void handleToggleFloating()}
+                disabled={!floatingSupported}
+                title={
+                  floatingSupported
+                    ? 'Open floating glass captions over YouTube or any Chrome tab'
+                    : 'Floating captions require desktop Chrome or Edge'
+                }
+                className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-40"
+                style={{
+                  borderColor: isFloatingOpen
+                    ? activeTheme.palette.accent
+                    : activeTheme.palette.border,
+                  color: isFloatingOpen
+                    ? activeTheme.palette.accent
+                    : activeTheme.palette.textSecondary,
+                }}
+              >
+                <PictureInPicture2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{isFloatingOpen ? 'Floating' : 'Float'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setZenMode(true)}
                 className="rounded-md border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
                 style={{
@@ -1043,6 +1295,11 @@ export default function App() {
           currentTimeMs={currentTimeMs}
           durationMs={durationMs}
           liveCaptionsActive={liveCaptionsActive}
+          captionMode={captionMode}
+          syncOffsetMs={syncOffsetMs}
+          isFloatingOpen={isFloatingOpen}
+          floatingSupported={floatingSupported}
+          isSyncedClockPlaying={isSyncedClockPlaying}
           savedSheets={savedSheets}
           driveUserEmail={driveUserEmail}
           driveToken={driveToken}
@@ -1057,6 +1314,13 @@ export default function App() {
             setLines(nextLines);
           }}
           onToggleLiveCaptions={handleToggleLiveCaptions}
+          onChangeCaptionMode={setCaptionMode}
+          onNudgeSyncOffset={handleNudgeSyncOffset}
+          onResetSyncOffset={handleResetSyncOffset}
+          onToggleFloating={() => void handleToggleFloating()}
+          onStartSyncedLyricsClock={handleStartSyncedLyricsClock}
+          onToggleSyncedClock={handleToggleSyncedClock}
+          onConnectTabAudio={() => void connectSystemAudio({ preserveLyrics: true })}
           onSaveSheet={handleSaveSheet}
           onLoadSheet={(sheet) => {
             setTrackTitle(sheet.title);
