@@ -1,0 +1,6 @@
+{
+  "name": "Lyravibe",
+  "description": "Universal audio-reactive lyrics and adaptive background theme engine with downloadable drop-in source code for web and app projects.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
