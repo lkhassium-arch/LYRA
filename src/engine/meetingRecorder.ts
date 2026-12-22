@@ -183,8 +183,8 @@ export class MeetingAudioRecorder {
 
     const chosenMime = pickBestMimeType();
     this.recorder = chosenMime
-      ? new MediaRecorder(outputStream, { mimeType: chosenMime, audioBitsPerSecond: 64000 })
-      : new MediaRecorder(outputStream);
+      ? new MediaRecorder(outputStream, { mimeType: chosenMime, audioBitsPerSecond: 32000 })
+      : new MediaRecorder(outputStream, { audioBitsPerSecond: 32000 });
     this.activeMimeType = (this.recorder.mimeType || chosenMime || 'audio/webm').split(';')[0];
 
     this.recorder.ondataavailable = (e) => {

@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   Download,
+  ExternalLink,
   FileAudio,
   Loader2,
   Mic,
@@ -33,8 +34,63 @@ import {
   type NoteAnalysis,
   type RecordedNoteSession,
 } from '../engine/notesTypes';
+import {
+  getCurrentMonthLabel,
+  loadMonthlyUsage,
+  recordAnalysisUsage,
+  recordTranscriptionUsage,
+  type MonthlyUsage,
+} from '../engine/usageTracker';
 import type { VibeTheme } from '../engine/vibeTypes';
 import { GoogleExportControls } from './GoogleExportControls';
+
+async function readApiResponse<T>(res: Response, fallbackError: string): Promise<{
+  data: T | null;
+  error: string | null;
+}> {
+  const rawText = await res.text().catch(() => '');
+  let parsed: (T & { error?: string }) | null = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText) as T & { error?: string };
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (res.ok && parsed) {
+    return { data: parsed, error: null };
+  }
+
+  if (parsed?.error) {
+    return { data: null, error: parsed.error };
+  }
+
+  if (res.status === 413) {
+    return {
+      data: null,
+      error: 'Recording is too large for upload (HTTP 413). Keep clips under ~3.2 MB (~12 min speech on Vercel) or upload a shorter clip.',
+    };
+  }
+  if (res.status === 404) {
+    return {
+      data: null,
+      error: 'Transcription endpoint not found (HTTP 404). Make sure the latest api/notes/transcribe.ts and vercel.json are pushed and redeployed.',
+    };
+  }
+  if (res.status === 504) {
+    return {
+      data: null,
+      error: 'Transcription timed out (HTTP 504). Try a shorter recording clip.',
+    };
+  }
+
+  const snippet = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+  return {
+    data: null,
+    error: snippet ? `HTTP ${res.status}: ${snippet}` : `${fallbackError} (HTTP ${res.status}).`,
+  };
+}
 
 interface NotesDrawerProps {
   theme: VibeTheme;
@@ -88,6 +144,7 @@ export function NotesDrawer({
   );
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('executive');
   const [lastAudioBlob, setLastAudioBlob] = useState<{ blob: Blob; filename: string } | null>(null);
+  const [monthlyUsage, setMonthlyUsage] = useState<MonthlyUsage>(() => loadMonthlyUsage());
 
   useEffect(() => {
     const rec = recorderRef.current;
@@ -158,14 +215,16 @@ export function NotesDrawer({
           mode,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        analysis?: NoteAnalysis;
-        error?: string;
-      };
-      if (!res.ok || !data.analysis) {
-        setErrorMsg(data.error || 'Could not analyze transcript.');
+      const { data, error } = await readApiResponse<{ analysis?: NoteAnalysis }>(
+        res,
+        'Could not analyze transcript'
+      );
+      if (error || !data?.analysis) {
+        setErrorMsg(error || 'Could not analyze transcript.');
         return null;
       }
+
+      setMonthlyUsage(recordAnalysisUsage());
 
       const updated: RecordedNoteSession = {
         ...session,
@@ -216,14 +275,16 @@ export function NotesDrawer({
           mimeType: result.mimeType,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        rawTranscript?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.rawTranscript) {
-        setErrorMsg(data.error || 'Could not transcribe recording.');
+      const { data, error } = await readApiResponse<{ rawTranscript?: string }>(
+        res,
+        'Could not transcribe recording'
+      );
+      if (error || !data?.rawTranscript) {
+        setErrorMsg(error || 'Could not transcribe recording.');
         return;
       }
+
+      setMonthlyUsage(recordTranscriptionUsage(result.durationMs, result.blob.size));
 
       const now = new Date();
       const stamp = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -503,7 +564,7 @@ export function NotesDrawer({
                     ? isPaused
                       ? 'Paused'
                       : `Recording ${sourceMode === 'mixed' ? 'Meet + Mic' : sourceMode === 'tab' ? 'Tab Audio' : 'Microphone'}`
-                    : 'Ready to record (up to ~18 MB per clip)'}
+                    : 'Ready to record (~3.2 MB max on Vercel · ~12 min speech at 32 kbps)'}
                 </p>
               </div>
 
@@ -602,6 +663,69 @@ export function NotesDrawer({
                 </button>
               </div>
             )}
+
+            {/* Honest browser-local monthly usage + direct links to account quotas */}
+            <div
+              className="space-y-3 border-t pt-4"
+              style={{ borderColor: theme.palette.border }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold" style={{ color: theme.palette.textMuted }}>
+                  This Month ({getCurrentMonthLabel()}) · This Browser
+                </h3>
+              </div>
+              <div className="grid grid-cols-3 gap-3 text-left">
+                <div>
+                  <p className="font-[family-name:var(--font-mono)] text-base font-medium tabular-nums">
+                    {monthlyUsage.transcriptions}
+                  </p>
+                  <p className="text-[11px]" style={{ color: theme.palette.textMuted }}>
+                    Transcriptions
+                  </p>
+                </div>
+                <div>
+                  <p className="font-[family-name:var(--font-mono)] text-base font-medium tabular-nums">
+                    {monthlyUsage.analyses}
+                  </p>
+                  <p className="text-[11px]" style={{ color: theme.palette.textMuted }}>
+                    Note Analyses
+                  </p>
+                </div>
+                <div>
+                  <p className="font-[family-name:var(--font-mono)] text-base font-medium tabular-nums">
+                    {(monthlyUsage.audioBytes / (1024 * 1024)).toFixed(1)} MB
+                  </p>
+                  <p className="text-[11px]" style={{ color: theme.palette.textMuted }}>
+                    Audio Processed
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px]">
+                <a
+                  href="https://aistudio.google.com/usage"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium hover:underline"
+                  style={{ color: theme.palette.accent }}
+                >
+                  Check live Gemini quota
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                <a
+                  href="https://vercel.com/dashboard"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium hover:underline"
+                  style={{ color: theme.palette.accent }}
+                >
+                  Check Vercel limits
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              </div>
+              <p className="text-[11px] leading-relaxed" style={{ color: theme.palette.textMuted }}>
+                Account-wide monthly limits and remaining balance are private to your Google AI Studio and Vercel dashboards and cannot be read directly from the browser.
+              </p>
+            </div>
           </div>
         )}
 
